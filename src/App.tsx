@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle, ArchiveRestore, Check, Download, FileArchive, FileText, FolderOpen,
-  History as HistoryIcon, Layers, Package, Plus, RefreshCw, Rewind, Trash2, Undo2, X,
+  History as HistoryIcon, Layers, Package, Plus, RefreshCw, Rewind, ShieldCheck, Trash2, Undo2, Wrench, X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -9,7 +9,7 @@ import { Progress as Bar } from "@/components/ui/progress";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   api, errText, fmtBytes, fmtDate, parseName,
-  type DestinationView, type FileRec, type Install, type Outcome, type Policy, type Preview, type Progress, type UndoKind, type UndoPlan,
+  type DestinationView, type FileRec, type Install, type Outcome, type Policy, type Preview, type Progress, type UndoKind, type UndoPlan, type VerifyReport,
 } from "./api";
 
 type Screen = "install" | "patches" | "history";
@@ -150,11 +150,20 @@ function FileList({ title, files, open }: { title: string; files: string[]; open
   );
 }
 
-function InstallScreen({ onDone }: { onDone: () => void }) {
-  const [source, setSource] = useState("");
-  const [dest, setDest] = useState(() => { try { return localStorage.getItem("lastDest") ?? ""; } catch { return ""; } });
-  const [name, setName] = useState("");
-  const [version, setVersion] = useState("");
+interface Prefill { source: string; dest: string; name: string; version: string }
+
+function lastDest() {
+  try { return localStorage.getItem("lastDest") ?? ""; } catch { return ""; }
+}
+
+function InstallScreen({ onDone, prefill }: { onDone: () => void; prefill: Prefill | null }) {
+  const [source, setSource] = useState(prefill?.source ?? "");
+  const [dest, setDest] = useState(prefill?.dest ?? lastDest());
+  const [name, setName] = useState(prefill?.name ?? "");
+  const [version, setVersion] = useState(prefill?.version ?? "");
+  const [replaceOn, setReplaceOn] = useState(true);
+  const [isFile, setIsFile] = useState(false);
+  const [subdir, setSubdir] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -162,23 +171,37 @@ function InstallScreen({ onDone }: { onDone: () => void }) {
   const [msg, setMsg] = useState<string | null>(null);
   const [prog, setProg] = useProgress();
 
-  const setSrc = (s: string | null) => {
+  const setSrc = (s: string | null, file = false) => {
     if (!s) return;
-    setSource(s); setPreview(null); setMsg(null);
-    const p = parseName(s);
-    setName(p.name); setVersion(p.version);
+    setSource(s); setPreview(null); setMsg(null); setIsFile(file);
+    if (file) {
+      // A single file: name it after the file, and default the version to today's date.
+      const base = s.split(/[\\/]/).pop() ?? s;
+      setName(base.replace(/\.[A-Za-z0-9]+$/, "")); setVersion(new Date().toISOString().slice(0, 10));
+    } else {
+      const p = parseName(s);
+      setName(p.name); setVersion(p.version);
+    }
   };
+  const showSubdir = isFile || preview?.kind === "file";
 
-  const doPreview = async () => {
+  /** Preview. If the name matches an applied install, upgrading is on by default and the preview is redone with it. */
+  const doPreview = async (replace: boolean = replaceOn) => {
     setErr(null); setMsg(null); setBusy(true);
-    try { setPreview(await api.preview(source, dest)); } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+    try {
+      let p = await api.preview(source, dest, subdir, name, null);
+      const r = p.replaceable;
+      if (replace && r && r.blocked_by.length === 0) p = await api.preview(source, dest, subdir, name, r.install_id);
+      setPreview(p);
+    } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
+  const replaceId = preview?.replaceable && preview.replaceable.blocked_by.length === 0 && replaceOn ? preview.replaceable.install_id : null;
 
   const doInstall = async () => {
     setErr(null); setBusy(true); setInstalling(true); setProg(null);
     try {
       try { localStorage.setItem("lastDest", dest); } catch { /* ignore */ }
-      const o: Outcome = await api.install(source, dest, name, version);
+      const o: Outcome = await api.install(source, dest, subdir, name, version, replaceId);
       setMsg(o.result === "applied" ? `Installed ${o.files} file${o.files === 1 ? "" : "s"} successfully.` : "Nothing changed: every file already matches, so no record was created.");
       setPreview(null); onDone();
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); setInstalling(false); }
@@ -189,11 +212,12 @@ function InstallScreen({ onDone }: { onDone: () => void }) {
   return (
     <div className="space-y-4">
       <PageHeader title="Install a patch" sub="Apply a mod release to your game folder. Everything is backed up first, so you can always undo it." />
-      <PathField step={1} label="Mod source" hint="A .zip release or an extracted folder" value={source} placeholder="Choose or paste a path…"
+      <PathField step={1} label="Mod source" hint="A .zip release, an extracted folder, or a single file" value={source} placeholder="Choose or paste a path…"
         onChange={(v) => { setSource(v); setPreview(null); }}
         actions={[
           { label: "Zip", icon: FileArchive, run: async () => setSrc(await api.pickZip()) },
           { label: "Folder", icon: FolderOpen, run: async () => setSrc(await api.pickFolder("Choose a mod folder")) },
+          { label: "File", icon: FileText, run: async () => { const f = await api.pickFile(); setSrc(f, !!f && !/\.zip$/i.test(f)); } },
         ]} />
       <PathField step={2} label="Game folder" hint="Where the files will be copied" value={dest} placeholder="Choose the game folder…"
         onChange={(v) => { setDest(v); setPreview(null); }}
@@ -201,10 +225,15 @@ function InstallScreen({ onDone }: { onDone: () => void }) {
       <Card className="grid gap-4 p-5 sm:grid-cols-2">
         <TextField label="Patch name" value={name} onChange={setName} />
         <TextField label="Version" value={version} onChange={setVersion} />
+        {showSubdir && (
+          <div className="sm:col-span-2">
+            <TextField label="Install into subfolder (optional, e.g. mods/plugins)" value={subdir} onChange={(v) => { setSubdir(v); setPreview(null); }} />
+          </div>
+        )}
       </Card>
 
       <div className="flex items-center gap-3">
-        <Button variant="secondary" size="lg" disabled={busy || !source || !dest} onClick={doPreview}>
+        <Button variant="secondary" size="lg" disabled={busy || !source || !dest} onClick={() => doPreview()}>
           {busy && !installing ? <RefreshCw className="size-4 animate-spin" /> : null}Preview changes
         </Button>
         <Button size="lg" disabled={busy || !preview || !ready || writes === 0} onClick={doInstall}>
@@ -232,10 +261,44 @@ function InstallScreen({ onDone }: { onDone: () => void }) {
             <Stat label="Unchanged" value={preview.unchanged.length} tone="text-muted-foreground" />
             <Stat label="Left from earlier" value={preview.orphaned.length} tone="text-sky-400" />
           </div>
+          {preview.replaceable && (
+            <div className="rounded-xl border border-primary/40 bg-primary/10 p-4 text-sm">
+              {preview.replaceable.blocked_by.length === 0 ? (
+                <label className="flex cursor-pointer items-start gap-3">
+                  <input type="checkbox" className="mt-1" checked={replaceOn}
+                    onChange={(e) => { setReplaceOn(e.target.checked); doPreview(e.target.checked); }} />
+                  <span>
+                    <span className="font-medium">Replace {preview.replaceable.name} {preview.replaceable.version}</span>
+                    <span className="block text-muted-foreground">
+                      Looks like an upgrade. The old version is removed first{preview.removed.length > 0 && <>, which also cleans up {preview.removed.length} file{preview.removed.length === 1 ? "" : "s"} the new one no longer ships</>}.
+                    </span>
+                  </span>
+                </label>
+              ) : (
+                <p>
+                  <span className="font-medium">{preview.replaceable.name} {preview.replaceable.version} is already installed</span>
+                  <span className="block text-muted-foreground">It can’t be replaced because later patches change the same files ({preview.replaceable.blocked_by.join(", ")}). This will install on top of it instead.</span>
+                </p>
+              )}
+            </div>
+          )}
+          {preview.conflicts.length > 0 && (
+            <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm">
+              <p className="flex items-center gap-2 font-medium text-amber-200"><AlertTriangle className="size-4" />This overwrites files from other patches</p>
+              {preview.conflicts.map((c) => (
+                <details key={c.install_id}>
+                  <summary className="cursor-pointer text-amber-100">{c.files.length} file{c.files.length === 1 ? "" : "s"} from {c.name} {c.version}</summary>
+                  <ul className="mt-1 max-h-32 overflow-auto font-mono text-xs leading-6 text-muted-foreground">{c.files.map((f) => <li key={f}>{f}</li>)}</ul>
+                </details>
+              ))}
+              <p className="text-xs text-muted-foreground">Nothing is lost, their versions are backed up. To remove {preview.conflicts.length === 1 ? "that patch" : "those patches"} later you will need to remove this one first.</p>
+            </div>
+          )}
           {writes === 0 && <p className="text-sm text-muted-foreground">Every file already matches, so installing would change nothing.</p>}
           <FileList title="New files" files={preview.add} open />
           <FileList title="Will be overwritten (originals backed up)" files={preview.overwrite} open />
           <FileList title="Unchanged" files={preview.unchanged} />
+          <FileList title="Removed with the old version (not in this one)" files={preview.removed} />
           <FileList title="From an earlier install, not in this one (left in place)" files={preview.orphaned} />
         </Card>
       )}
@@ -305,7 +368,52 @@ function UndoDialog({ undo, onClose, onDone }: { undo: UndoState | null; onClose
 
 // ---------------- Installed patches ----------------
 
-function PatchesScreen({ data, refresh }: { data: DestinationView[]; refresh: () => void }) {
+function VerifyDialog({ report, title, onClose }: { report: VerifyReport | null; title: string; onClose: () => void }) {
+  const bad = report?.items.filter((i) => i.status === "modified" || i.status === "missing") ?? [];
+  const tag = (ok: boolean, text: string) => <span className={ok ? "text-emerald-400" : "text-amber-400"}>{text}</span>;
+  return (
+    <Dialog open={!!report} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>Verify {title}</DialogTitle><DialogDescription>Checks the game folder against what this install wrote.</DialogDescription></DialogHeader>
+        {report && <>
+          <div className="grid grid-cols-4 gap-2">
+            <Stat label="Match" value={report.ok} tone="text-emerald-400" />
+            <Stat label="Modified" value={report.modified} tone="text-amber-400" />
+            <Stat label="Missing" value={report.missing} tone="text-red-400" />
+            <Stat label="Replaced later" value={report.superseded} tone="text-muted-foreground" />
+          </div>
+          <p className="text-sm text-muted-foreground">
+            Records: {report.manifest === "none" ? "no manifest" : tag(report.manifest === "ok", report.manifest === "ok" ? "intact" : "do not match their manifest")} ·{" "}
+            Cached source: {report.cache === "none" ? "none" : tag(report.cache === "ok", report.cache === "ok" ? "matches" : report.cache === "missing" ? "missing or unreadable" : `${report.cache_issues.length} file(s) differ`)}
+          </p>
+          {bad.length > 0 ? (
+            <ul className="max-h-40 overflow-auto rounded-lg border bg-background/40 p-2 font-mono text-xs">
+              {bad.map((b) => <li key={b.rel_path}><span className={b.status === "missing" ? "text-red-400" : "text-amber-400"}>{b.status}</span> {b.rel_path}</li>)}
+            </ul>
+          ) : <p className="flex items-center gap-2 text-sm text-emerald-300"><Check className="size-4" />Every file still matches.</p>}
+        </>}
+        <DialogFooter><Button variant="outline" onClick={onClose}>Close</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function PatchesScreen({ data, refresh, onRepair }: { data: DestinationView[]; refresh: () => void; onRepair: (p: Prefill) => void }) {
+  const [verify, setVerify] = useState<{ title: string; report: VerifyReport } | null>(null);
+  const [cacheBytes, setCacheBytes] = useState(0);
+  const [note, setNote] = useState<string | null>(null);
+  const loadCache = useCallback(() => { api.cacheSize().then(setCacheBytes).catch(() => {}); }, []);
+  useEffect(loadCache, [loadCache, data]);
+  const runVerify = async (i: Install) => {
+    try { setVerify({ title: `${i.patch_name} ${i.version}`, report: await api.verify(i.id) }); } catch (e) { setErr(errText(e)); }
+  };
+  const clear = async () => {
+    try {
+      const r = await api.clearCache();
+      setNote(`Removed ${r.removed} cached source${r.removed === 1 ? "" : "s"} (${fmtBytes(r.bytes)}).`);
+      loadCache(); refresh();
+    } catch (e) { setErr(errText(e)); }
+  };
   const [undo, setUndo] = useState<UndoState | null>(null);
   const [files, setFiles] = useState<{ title: string; list: FileRec[] } | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -320,7 +428,13 @@ function PatchesScreen({ data, refresh }: { data: DestinationView[]; refresh: ()
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Installed patches" sub="Everything ModPatcher has applied, newest first." />
+      <PageHeader title="Installed patches" sub="Everything ModPatcher has applied, newest first.">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          Cached sources: {fmtBytes(cacheBytes)}
+          <Button size="sm" variant="outline" onClick={clear}>Clear unused</Button>
+        </div>
+      </PageHeader>
+      {note && <p className="text-sm text-muted-foreground">{note}</p>}
       <ErrorBox msg={err} onClose={() => setErr(null)} />
       {!data.length && <Empty icon={Layers} title="Nothing installed yet" hint="Install a patch and it will show up here." />}
       {data.map((d) => {
@@ -348,6 +462,8 @@ function PatchesScreen({ data, refresh }: { data: DestinationView[]; refresh: ()
                   <div className="flex gap-1">
                     <Button size="sm" variant="ghost" onClick={() => view(i)}><FileText className="size-4" />Files</Button>
                     {i.status === "applied" && <>
+                      <Button size="sm" variant="ghost" onClick={() => runVerify(i)}><ShieldCheck className="size-4" />Verify</Button>
+                      {i.cache_file && <Button size="sm" variant="ghost" title="Reinstall from the cached source" onClick={() => onRepair({ source: i.cache_file!, dest: d.path, name: i.patch_name, version: i.version })}><Wrench className="size-4" />Repair</Button>}
                       <Button size="sm" variant="ghost" onClick={() => start("rollback", i.id, `Roll back to ${i.patch_name} ${i.version}`)}><Rewind className="size-4" />Roll back to here</Button>
                       <Button size="sm" variant="ghost" className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => start("uninstall", i.id, `Uninstall ${i.patch_name} ${i.version}`)}><Trash2 className="size-4" />Uninstall</Button>
                     </>}
@@ -359,6 +475,7 @@ function PatchesScreen({ data, refresh }: { data: DestinationView[]; refresh: ()
         );
       })}
       <UndoDialog undo={undo} onClose={() => setUndo(null)} onDone={refresh} />
+      <VerifyDialog report={verify?.report ?? null} title={verify?.title ?? ""} onClose={() => setVerify(null)} />
       <Dialog open={!!files} onOpenChange={(o) => !o && setFiles(null)}>
         <DialogContent className="max-w-2xl">
           <DialogHeader><DialogTitle>{files?.title}</DialogTitle><DialogDescription>{files?.list.length} files written by this install.</DialogDescription></DialogHeader>
@@ -426,6 +543,7 @@ export default function App() {
   const [screen, setScreen] = useState<Screen>("install");
   const [data, setData] = useState<DestinationView[]>([]);
   const [err, setErr] = useState<string | null>(null);
+  const [prefill, setPrefill] = useState<Prefill | null>(null);
   const refresh = useCallback(() => { api.listInstalled().then(setData).catch((e) => setErr(errText(e))); }, []);
   useEffect(refresh, [refresh]);
 
@@ -440,7 +558,7 @@ export default function App() {
         </div>
         <nav className="space-y-1">
           {tabs.map(([k, label, Icon]) => (
-            <button key={k} onClick={() => { setScreen(k); refresh(); }}
+            <button key={k} onClick={() => { if (k === "install") setPrefill(null); setScreen(k); refresh(); }}
               className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition ${screen === k ? "bg-sidebar-accent text-foreground" : "text-muted-foreground hover:bg-sidebar-accent/50 hover:text-foreground"}`}>
               <Icon className={`size-4 ${screen === k ? "text-primary" : ""}`} />{label}
               {k === "patches" && applied > 0 && <span className="ml-auto rounded-full bg-primary/20 px-2 py-0.5 text-xs text-primary">{applied}</span>}
@@ -452,8 +570,8 @@ export default function App() {
       <main className="min-w-0 flex-1 overflow-auto p-8">
         <div className="mx-auto max-w-3xl space-y-4">
           <ErrorBox msg={err} onClose={() => setErr(null)} />
-          {screen === "install" && <InstallScreen onDone={refresh} />}
-          {screen === "patches" && <PatchesScreen data={data} refresh={refresh} />}
+          {screen === "install" && <InstallScreen key={prefill?.source ?? "new"} onDone={refresh} prefill={prefill} />}
+          {screen === "patches" && <PatchesScreen data={data} refresh={refresh} onRepair={(p) => { setPrefill(p); setScreen("install"); }} />}
           {screen === "history" && <HistoryScreen data={data} />}
         </div>
       </main>

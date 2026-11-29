@@ -44,13 +44,14 @@ fn progress_emitter(app: AppHandle) -> impl Fn(crate::ctl::Progress) {
 #[tauri::command]
 pub async fn preview(state: State<'_, Arc<AppState>>, source: String,
     destination: String,
+    subdir: Option<String>,
     name: String,
     replace: Option<String>,
 ) -> Res<Preview> {
     let s = state.inner().clone();
     blocking(move || {
         let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?;
-        install::preview(&conn, &s.tmp, Path::new(&destination), Path::new(&source), &name, replace.as_deref())
+        install::preview(&conn, &s.tmp, Path::new(&destination), Path::new(&source), subdir.as_deref().unwrap_or(""), &name, replace.as_deref())
     })
     .await
 }
@@ -61,6 +62,7 @@ pub async fn install(
     state: State<'_, Arc<AppState>>,
     source: String,
     destination: String,
+    subdir: Option<String>,
     name: String,
     version: String,
     replace: Option<String>,
@@ -72,7 +74,7 @@ pub async fn install(
         let progress = progress_emitter(app);
         let ctl = Ctl { cancel: &s.cancel, progress: &progress, crash_after: None };
         install::install(
-            &conn, &s.store, &s.cache, &s.tmp, Path::new(&destination), Path::new(&source), &name, &version, replace.as_deref(), &ctl,
+            &conn, &s.store, &s.cache, &s.tmp, Path::new(&destination), Path::new(&source), subdir.as_deref().unwrap_or(""), &name, &version, replace.as_deref(), &ctl,
         )
     })
     .await

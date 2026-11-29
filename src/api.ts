@@ -14,6 +14,8 @@ export interface Install {
   status: "applied" | "rolled_back" | "uninstalled" | "failed";
   seq: number;
   file_count: number;
+  manifest_hash: string | null;
+  cache_file: string | null;
 }
 export interface DestinationView {
   id: number;
@@ -34,6 +36,19 @@ export interface Preview {
   unchanged: string[];
   orphaned: string[];
   total_bytes: number;
+  conflicts: { install_id: string; name: string; version: string; files: string[] }[];
+  replaceable: { install_id: string; name: string; version: string; blocked_by: string[] } | null;
+  removed: string[];
+}
+export interface VerifyReport {
+  items: { rel_path: string; status: "ok" | "modified" | "missing" | "superseded" }[];
+  ok: number;
+  modified: number;
+  missing: number;
+  superseded: number;
+  manifest: "ok" | "mismatch" | "none";
+  cache: "ok" | "mismatch" | "missing" | "none";
+  cache_issues: string[];
 }
 export type Outcome = { result: "applied"; id: string; files: number } | { result: "nothing_changed" };
 export interface DriftItem {
@@ -56,9 +71,13 @@ export interface Progress {
 }
 
 export const api = {
-  preview: (source: string, destination: string) => invoke<Preview>("preview", { source, destination }),
-  install: (source: string, destination: string, name: string, version: string) =>
-    invoke<Outcome>("install", { source, destination, name, version }),
+  preview: (source: string, destination: string, subdir: string, name: string, replace: string | null) =>
+    invoke<Preview>("preview", { source, destination, subdir, name, replace }),
+  install: (source: string, destination: string, subdir: string, name: string, version: string, replace: string | null) =>
+    invoke<Outcome>("install", { source, destination, subdir, name, version, replace }),
+  verify: (installId: string) => invoke<VerifyReport>("verify_install", { installId }),
+  cacheSize: () => invoke<number>("cache_size"),
+  clearCache: () => invoke<{ removed: number; bytes: number }>("clear_cache"),
   listInstalled: () => invoke<DestinationView[]>("list_installed"),
   installFiles: (installId: string) => invoke<FileRec[]>("install_files", { installId }),
   planUndo: (kind: UndoKind, id: string) => invoke<UndoPlan>("plan_undo", { kind, id }),
@@ -67,6 +86,10 @@ export const api = {
   onProgress: (cb: (p: Progress) => void) => listen<Progress>("progress", (e) => cb(e.payload)),
   pickFolder: async (title: string) => {
     const r = await open({ directory: true, multiple: false, title });
+    return typeof r === "string" ? r : null;
+  },
+  pickFile: async () => {
+    const r = await open({ multiple: false, title: "Choose a file" });
     return typeof r === "string" ? r : null;
   },
   pickZip: async () => {

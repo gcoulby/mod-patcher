@@ -26,7 +26,19 @@ pub struct Staged {
     pub kind: &'static str,
     /// Normalised relative paths, sorted.
     pub files: Vec<String>,
+    /// For a single-file source: the file itself (its destination path may include a subfolder).
+    single: Option<PathBuf>,
     _guard: Option<TempGuard>,
+}
+
+impl Staged {
+    /// Where to read the source content for a destination-relative path.
+    pub fn src(&self, rel: &str) -> PathBuf {
+        match &self.single {
+            Some(p) => p.clone(),
+            None => paths::join(&self.root, rel),
+        }
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -117,19 +129,28 @@ fn extract_zip(zip_path: &Path, into: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Resolve the source: a directory is used in place, a `.zip` is extracted to a temp directory with path checks.
-pub fn stage_source(tmp_root: &Path, source: &Path) -> Res<Staged> {
+/// Resolve the source: a directory is used in place, a `.zip` is extracted to a temp directory with path checks,
+/// and any other single file is installed as is (into `subdir` of the destination, if given).
+pub fn stage_source(tmp_root: &Path, source: &Path, subdir: &str) -> Res<Staged> {
     let md = fs::metadata(source).map_err(|e| store::io_msg(source, "open", &e))?;
+    let is_zip = source.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false);
+    if md.is_file() && !is_zip {
+        let name = source.file_name().unwrap().to_string_lossy().to_string();
+        let sub = subdir.trim().trim_matches(['/', '\\']);
+        let rel = paths::clean_rel(&if sub.is_empty() { name } else { format!("{sub}/{name}") })?;
+        let root = source.parent().unwrap_or(source).to_path_buf();
+        return Ok(Staged { root, kind: "file", files: vec![rel], single: Some(source.to_path_buf()), _guard: None });
+    }
     let (root, kind, guard) = if md.is_dir() {
         (source.to_path_buf(), "directory", None)
-    } else if source.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false) {
+    } else if is_zip {
         let dir = tmp_root.join(uuid::Uuid::now_v7().to_string());
         fs::create_dir_all(&dir).map_err(|e| store::io_msg(&dir, "create", &e))?;
         let guard = TempGuard(dir.clone());
         extract_zip(source, &dir)?;
         (dir, "zip", Some(guard))
     } else {
-        return Err(format!("'{}' is neither a folder nor a .zip file. Pick a different source.", source.display()));
+        return Err(format!("'{}' cannot be used as a source. Pick a folder, a .zip or a file.", source.display()));
     };
     let mut files = Vec::new();
     walk(&root, &root, &mut files)?;
@@ -143,7 +164,7 @@ pub fn stage_source(tmp_root: &Path, source: &Path) -> Res<Staged> {
     if files.is_empty() {
         return Err("The source contains no files. Pick a different source.".into());
     }
-    Ok(Staged { root, kind, files, _guard: guard })
+    Ok(Staged { root, kind, files, single: None, _guard: guard })
 }
 
 struct Work {
@@ -173,7 +194,7 @@ fn make_plan(conn: &Connection, dest: &Path, staged: &Staged, replace: Option<&s
     };
     let mut work = Vec::new();
     for rel in &staged.files {
-        let src = paths::join(&staged.root, rel);
+        let src = staged.src(rel);
         let target = paths::resolve_inside(dest, rel)?;
         let src_hash = store::hash_file(&src)?;
         let size = fs::metadata(&src).map_err(|e| store::io_msg(&src, "inspect", &e))?.len();
@@ -252,8 +273,8 @@ fn find_replaceable(conn: &Connection, dest: &Path, name: &str) -> Res<Option<Re
     }
 }
 
-pub fn preview(conn: &Connection, tmp_root: &Path, dest: &Path, source: &Path, name: &str, replace: Option<&str>) -> Res<Preview> {
-    let staged = stage_source(tmp_root, source)?;
+pub fn preview(conn: &Connection, tmp_root: &Path, dest: &Path, source: &Path, subdir: &str, name: &str, replace: Option<&str>) -> Res<Preview> {
+    let staged = stage_source(tmp_root, source, subdir)?;
     let mut p = make_plan(conn, dest, &staged, replace)?.preview;
     p.replaceable = find_replaceable(conn, dest, name)?;
     Ok(p)
@@ -267,12 +288,13 @@ pub fn install(
     tmp_root: &Path,
     dest: &Path,
     source: &Path,
+    subdir: &str,
     name: &str,
     version: &str,
     replace: Option<&str>,
     ctl: &Ctl,
 ) -> Res<Outcome> {
-    let staged = stage_source(tmp_root, source)?;
+    let staged = stage_source(tmp_root, source, subdir)?;
     if let Some(id) = replace {
         // Upgrade: take the old version off first. Files the user changed since are kept, not overwritten.
         ctl.check_cancel()?;
@@ -447,7 +469,7 @@ mod tests {
 
     fn do_install_named(e: &Env, src: &Path, name: &str, ver: &str, crash: Option<usize>, replace: Option<&str>) -> Res<Outcome> {
         let ctl = Ctl { cancel: &e.cancel, progress: &|_| {}, crash_after: crash };
-        install(&e.conn, &e.store, &e.cache, &e.tmp, &e.dest, src, name, ver, replace, &ctl)
+        install(&e.conn, &e.store, &e.cache, &e.tmp, &e.dest, src, "", name, ver, replace, &ctl)
     }
 
     fn undo(e: &Env, kind: &str, id: &str, policy: Policy) -> Res<()> {
@@ -620,7 +642,7 @@ mod tests {
         let a = make_src(&e, "a", &[("shared.txt", b"a"), ("a_only.txt", b"a1")]);
         let b = make_src(&e, "b", &[("shared.txt", b"b"), ("b_only.txt", b"b1")]);
         let ia = id_of(do_install_named(&e, &a, "ModA", "1", None, None));
-        let p = preview(&e.conn, &e.tmp, &e.dest, &b, "ModB", None).unwrap();
+        let p = preview(&e.conn, &e.tmp, &e.dest, &b, "", "ModB", None).unwrap();
         assert_eq!(p.conflicts.len(), 1);
         assert_eq!(p.conflicts[0].install_id, ia);
         assert_eq!(p.conflicts[0].files, vec!["shared.txt"]);
@@ -638,11 +660,11 @@ mod tests {
         let v2 = make_src(&e, "v2", &[("shared.txt", b"v2"), ("keep.txt", b"k2"), ("new.txt", b"n")]);
         let i1 = id_of(do_install_named(&e, &v1, "Victory-Lite", "1", None, None));
 
-        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "victory-lite", None).unwrap();
+        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "", "victory-lite", None).unwrap();
         let r = p.replaceable.expect("same name is replaceable");
         assert_eq!(r.install_id, i1);
         assert!(r.blocked_by.is_empty());
-        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "Victory-Lite", Some(&i1)).unwrap();
+        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "", "Victory-Lite", Some(&i1)).unwrap();
         assert_eq!(p.removed, vec!["old_only.txt"]);
         assert!(p.conflicts.is_empty(), "the replaced version is not a conflict");
         assert!(p.orphaned.is_empty());
@@ -663,7 +685,7 @@ mod tests {
         let v2 = make_src(&e, "v2", &[("x.txt", b"2")]);
         id_of(do_install_named(&e, &v1, "Mod", "1", None, None));
         id_of(do_install_named(&e, &other, "Other", "1", None, None));
-        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "Mod", None).unwrap();
+        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "", "Mod", None).unwrap();
         assert_eq!(p.replaceable.unwrap().blocked_by.len(), 1);
     }
 
@@ -718,5 +740,31 @@ mod tests {
         let c = db::install_get(&e.conn, &id).unwrap().cache_file.unwrap();
         assert_eq!(fs::read(&c).unwrap(), fs::read(&zp).unwrap());
         assert_eq!(verify::verify(&e.conn, &id).unwrap().cache, "ok");
+    }
+
+    #[test]
+    fn single_file_source_goes_into_subfolder_and_round_trips() {
+        let e = env();
+        write(&e.dest, "mods/x.dll", b"orig");
+        let before = snapshot(&e.dest);
+        let f = e.root.join("x.dll");
+        fs::write(&f, b"new").unwrap();
+        let p = preview(&e.conn, &e.tmp, &e.dest, &f, "mods", "X", None).unwrap();
+        assert_eq!((p.kind.as_str(), p.overwrite.clone()), ("file", vec!["mods/x.dll".to_string()]));
+
+        let ctl = Ctl { cancel: &e.cancel, progress: &|_| {}, crash_after: None };
+        let id = match install(&e.conn, &e.store, &e.cache, &e.tmp, &e.dest, &f, "mods", "X", "1", None, &ctl).unwrap() {
+            Outcome::Applied { id, .. } => id,
+            o => panic!("{o:?}"),
+        };
+        assert_eq!(fs::read(e.dest.join("mods/x.dll")).unwrap(), b"new");
+        assert_eq!(verify::verify(&e.conn, &id).unwrap().cache, "ok");
+        undo(&e, "restore", &dest_id(&e), Policy::Abort).unwrap();
+        assert_eq!(snapshot(&e.dest), before);
+
+        // escaping subfolders are rejected, and a bare file lands in the root
+        assert!(preview(&e.conn, &e.tmp, &e.dest, &f, "../out", "X", None).is_err());
+        let p = preview(&e.conn, &e.tmp, &e.dest, &f, "", "X", None).unwrap();
+        assert_eq!(p.add, vec!["x.dll"]);
     }
 }

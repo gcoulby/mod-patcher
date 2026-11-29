@@ -3,7 +3,7 @@
 
 use crate::db;
 use crate::install::Staged;
-use crate::paths::{self, Res};
+use crate::paths::Res;
 use crate::store::io_msg;
 use rusqlite::Connection;
 use std::collections::HashSet;
@@ -46,7 +46,8 @@ impl Cache {
                 let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
                 for rel in &staged.files {
                     z.start_file(rel.as_str(), opts).map_err(|e| format!("Could not cache '{rel}': {e}"))?;
-                    let mut r = fs::File::open(paths::join(&staged.root, rel)).map_err(|e| io_msg(&staged.root, "read", &e))?;
+                    let from = staged.src(rel);
+                    let mut r = fs::File::open(&from).map_err(|e| io_msg(&from, "read", &e))?;
                     std::io::copy(&mut r, &mut z).map_err(|e| format!("Could not cache '{rel}': {e}"))?;
                 }
                 z.finish().map_err(|e| format!("Could not finish the cache archive: {e}"))?;
