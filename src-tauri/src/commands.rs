@@ -233,9 +233,9 @@ pub async fn list_links(state: State<'_, Arc<AppState>>) -> Res<Vec<updater::Lin
 }
 
 #[tauri::command]
-pub async fn link_github(state: State<'_, Arc<AppState>>, destination_id: i64, patch_name: String, repo: String, pattern: String) -> Res<()> {
+pub async fn link_github(state: State<'_, Arc<AppState>>, destination_id: i64, patch_name: String, repo: String, pattern: String, auto: bool) -> Res<()> {
     let s = state.inner().clone();
-    blocking(move || { let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?; updater::link_set(&conn, destination_id, &patch_name, &repo, &pattern) }).await
+    blocking(move || { let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?; updater::link_set(&conn, destination_id, &patch_name, &repo, &pattern, auto) }).await
 }
 
 #[tauri::command]

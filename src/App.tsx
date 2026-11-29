@@ -436,10 +436,11 @@ function ScriptsPanel({ dest, onError }: { dest: number; onError: (m: string) =>
 function LinkDialog({ target, link, onClose, onSaved }: { target: { dest: number; name: string } | null; link: GithubLink | undefined; onClose: () => void; onSaved: () => void }) {
   const [repo, setRepo] = useState("");
   const [pattern, setPattern] = useState("");
+  const [auto, setAuto] = useState(true);
   const [err, setErr] = useState<string | null>(null);
-  useEffect(() => { setRepo(link?.repo ?? ""); setPattern(link?.asset_pattern ?? ""); setErr(null); }, [target, link]);
+  useEffect(() => { setRepo(link?.repo ?? ""); setPattern(link?.asset_pattern ?? ""); setAuto(link?.auto ?? true); setErr(null); }, [target, link]);
   if (!target) return null;
-  const save = async () => { try { await api.linkGithub(target.dest, target.name, repo, pattern); onSaved(); onClose(); } catch (e) { setErr(errText(e)); } };
+  const save = async () => { try { await api.linkGithub(target.dest, target.name, repo, pattern, auto); onSaved(); onClose(); } catch (e) { setErr(errText(e)); } };
   const remove = async () => { try { await api.unlinkGithub(target.dest, target.name); onSaved(); onClose(); } catch (e) { setErr(errText(e)); } };
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -450,6 +451,10 @@ function LinkDialog({ target, link, onClose, onSaved }: { target: { dest: number
         </DialogHeader>
         <TextField label="Repository (owner/name or URL)" value={repo} onChange={setRepo} />
         <TextField label="Only use zip files containing (optional, e.g. lite)" value={pattern} onChange={setPattern} />
+        <label className="flex cursor-pointer items-start gap-3 text-sm">
+          <input type="checkbox" className="mt-1" checked={auto} onChange={(e) => setAuto(e.target.checked)} />
+          <span><span className="font-medium">Update automatically</span><span className="block text-xs text-muted-foreground">Install new releases when ModPatcher starts. The old version is backed up, so you can still roll back.</span></span>
+        </label>
         <ErrorBox msg={err} />
         <DialogFooter>
           {link && <Button variant="outline" className="mr-auto text-destructive" onClick={remove}>Unlink</Button>}
@@ -685,8 +690,27 @@ export default function App() {
     setChecking(true);
     try { setUpdates(await api.checkUpdates()); } catch (e) { setErr(errText(e)); } finally { setChecking(false); }
   }, []);
-  // Look for new releases whenever the app starts.
-  useEffect(() => { loadLinks(); check(); }, [loadLinks, check]);
+  const [autoMsg, setAutoMsg] = useState<string | null>(null);
+  // On start: look for new releases and install those linked with "update automatically".
+  useEffect(() => {
+    (async () => {
+      loadLinks();
+      setChecking(true);
+      let found: UpdateStatus[] = [];
+      try { found = await api.checkUpdates(); setUpdates(found); } catch (e) { setErr(errText(e)); } finally { setChecking(false); }
+      const links = await api.listLinks().catch(() => [] as GithubLink[]);
+      for (const u of found.filter((x) => x.available)) {
+        if (!links.some((l) => l.auto && l.destination_id === u.destination_id && l.patch_name.toLowerCase() === u.patch_name.toLowerCase())) continue;
+        setAutoMsg(`Updating ${u.patch_name} to ${u.latest_version}…`);
+        try {
+          await api.applyUpdate(u.destination_id, u.patch_name);
+          setAutoMsg(`Updated ${u.patch_name} to ${u.latest_version}.`);
+        } catch (e) { setAutoMsg(null); setErr(`Automatic update of ${u.patch_name} failed: ${errText(e)}`); }
+      }
+      refresh();
+      api.checkUpdates().then(setUpdates).catch(() => {});
+    })();
+  }, [loadLinks, refresh]);
   const pending = updates.filter((u) => u.available).length;
 
   const applied = data.reduce((n, d) => n + d.installs.filter((i) => i.status === "applied").length, 0);
@@ -713,6 +737,7 @@ export default function App() {
       <main className="min-w-0 flex-1 overflow-auto p-8">
         <div className="mx-auto max-w-3xl space-y-4">
           <ErrorBox msg={err} onClose={() => setErr(null)} />
+          {autoMsg && <div className="rounded-xl border border-primary/40 bg-primary/10 p-3 text-sm">{autoMsg}</div>}
           {screen === "install" && <InstallScreen key={prefill?.source ?? "new"} onDone={refresh} prefill={prefill} />}
           {screen === "patches" && <PatchesScreen data={data} refresh={refresh} onRepair={(p) => { setPrefill(p); setScreen("install"); }} updates={updates} links={links} checking={checking} onCheck={check} onLinksChanged={loadLinks} />}
           {screen === "history" && <HistoryScreen data={data} />}

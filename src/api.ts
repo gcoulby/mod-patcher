@@ -77,6 +77,7 @@ export interface GithubLink {
   repo: string;
   asset_pattern: string;
   stamp: string | null;
+  auto: boolean;
 }
 export interface UpdateStatus {
   destination_id: number;
@@ -106,8 +107,8 @@ export const api = {
   deleteScript: (id: number) => invoke<void>("delete_script", { id }),
   runScript: (id: number) => invoke<number>("run_script", { id }),
   listLinks: () => invoke<GithubLink[]>("list_links"),
-  linkGithub: (destinationId: number, patchName: string, repo: string, pattern: string) =>
-    invoke<void>("link_github", { destinationId, patchName, repo, pattern }),
+  linkGithub: (destinationId: number, patchName: string, repo: string, pattern: string, auto: boolean) =>
+    invoke<void>("link_github", { destinationId, patchName, repo, pattern, auto }),
   unlinkGithub: (destinationId: number, patchName: string) => invoke<void>("unlink_github", { destinationId, patchName }),
   checkUpdates: () => invoke<UpdateStatus[]>("check_updates"),
   applyUpdate: (destinationId: number, patchName: string) => invoke<Outcome>("apply_update", { destinationId, patchName }),

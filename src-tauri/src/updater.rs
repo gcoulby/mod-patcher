@@ -24,6 +24,8 @@ pub struct Link {
     pub repo: String,
     pub asset_pattern: String,
     pub stamp: Option<String>,
+    /// Install new releases without asking.
+    pub auto: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -56,11 +58,11 @@ pub struct Release {
 
 pub fn links(conn: &Connection) -> Res<Vec<Link>> {
     let mut st = conn
-        .prepare("SELECT destination_id, patch_name, repo, asset_pattern, stamp FROM github_links ORDER BY destination_id, patch_name")
+        .prepare("SELECT destination_id, patch_name, repo, asset_pattern, stamp, auto FROM github_links ORDER BY destination_id, patch_name")
         .map_err(e)?;
     let rows = st
         .query_map([], |r| {
-            Ok(Link { destination_id: r.get(0)?, patch_name: r.get(1)?, repo: r.get(2)?, asset_pattern: r.get(3)?, stamp: r.get(4)? })
+            Ok(Link { destination_id: r.get(0)?, patch_name: r.get(1)?, repo: r.get(2)?, asset_pattern: r.get(3)?, stamp: r.get(4)?, auto: r.get(5)? })
         })
         .map_err(e)?;
     rows.collect::<Result<_, _>>().map_err(e)
@@ -73,13 +75,13 @@ pub fn link_get(conn: &Connection, dest_id: i64, patch_name: &str) -> Res<Link> 
         .ok_or_else(|| format!("'{patch_name}' is not linked to a GitHub repository. Link it first."))
 }
 
-pub fn link_set(conn: &Connection, dest_id: i64, patch_name: &str, repo: &str, pattern: &str) -> Res<()> {
+pub fn link_set(conn: &Connection, dest_id: i64, patch_name: &str, repo: &str, pattern: &str, auto: bool) -> Res<()> {
     let repo = parse_repo(repo)?;
     // Changing the repository or asset pattern invalidates the remembered stamp.
     conn.execute(
-        "INSERT INTO github_links (destination_id, patch_name, repo, asset_pattern) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(destination_id, patch_name) DO UPDATE SET repo = ?3, asset_pattern = ?4, stamp = NULL",
-        params![dest_id, patch_name, repo, pattern.trim()],
+        "INSERT INTO github_links (destination_id, patch_name, repo, asset_pattern, auto) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(destination_id, patch_name) DO UPDATE SET repo = ?3, asset_pattern = ?4, auto = ?5, stamp = NULL",
+        params![dest_id, patch_name, repo, pattern.trim(), auto],
     )
     .map_err(e)?;
     Ok(())
@@ -354,10 +356,11 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         db::migrate(&conn).unwrap();
         let d = db::destination_get_or_create(&conn, "C:/Game").unwrap();
-        link_set(&conn, d, "Victory", "https://github.com/o/r", "lite").unwrap();
+        link_set(&conn, d, "Victory", "https://github.com/o/r", "lite", true).unwrap();
+        assert!(link_get(&conn, d, "Victory").unwrap().auto);
         stamp_set(&conn, d, "Victory", "2:t").unwrap();
         assert_eq!(link_get(&conn, d, "victory").unwrap().stamp.as_deref(), Some("2:t"));
-        link_set(&conn, d, "Victory", "o/r2", "").unwrap(); // re-linking resets the stamp
+        link_set(&conn, d, "Victory", "o/r2", "", false).unwrap(); // re-linking resets the stamp
         let l = link_get(&conn, d, "Victory").unwrap();
         assert_eq!((l.repo.as_str(), l.stamp), ("o/r2", None));
         link_remove(&conn, d, "Victory").unwrap();
