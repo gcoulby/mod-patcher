@@ -147,3 +147,11 @@ pnpm tauri dev          # run the app
 pnpm tauri build        # release build
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
+
+## Releasing ModPatcher itself
+
+- `.github/workflows/ci.yml` builds the frontend and runs `cargo test` on every push to main and every PR.
+- `.github/workflows/release.yml` runs when a `v*` tag is pushed: checks the tag matches `version` in `tauri.conf.json` and `Cargo.toml`, tests, builds the Windows installers, signs them and publishes a GitHub release with `latest.json`.
+- To release: bump the version in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `package.json`, commit, then `git tag vX.Y.Z && git push --tags`.
+- Installed copies check `https://github.com/gcoulby/mod-patcher/releases/latest/download/latest.json` on start and offer "Update and restart" (`AppUpdateBanner` in `App.tsx`).
+- Repo secrets needed: `TAURI_SIGNING_PRIVATE_KEY` (contents of the private key) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (empty for the current key). The matching public key is in `tauri.conf.json`. Losing the private key means installed copies can no longer update.

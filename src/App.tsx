@@ -3,6 +3,8 @@ import {
   AlertTriangle, ArchiveRestore, Check, Download, FileArchive, FileText, FolderOpen,
   ArrowUpCircle, GitBranch, History as HistoryIcon, Layers, Package, Pencil, Play, Plus, RefreshCw, Rewind, ShieldCheck, Terminal, Trash2, Undo2, Wrench, X,
 } from "lucide-react";
+import { check as checkAppUpdate, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Progress as Bar } from "@/components/ui/progress";
@@ -673,6 +675,32 @@ function HistoryScreen({ data }: { data: DestinationView[] }) {
   );
 }
 
+// ---------------- ModPatcher self-update ----------------
+
+/** Checks the latest ModPatcher release on GitHub. Installing restarts the app, so it waits for a click. */
+function AppUpdateBanner() {
+  const [update, setUpdate] = useState<Update | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => { checkAppUpdate().then(setUpdate).catch(() => { /* offline or no release yet */ }); }, []);
+  if (!update && !err) return null;
+  const go = async () => {
+    setBusy(true); setErr(null);
+    try { await update!.downloadAndInstall(); await relaunch(); } catch (e) { setErr(`Could not update ModPatcher: ${errText(e)}. Download the latest installer from GitHub instead.`); setBusy(false); }
+  };
+  return (
+    <>
+      {update && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-primary/40 bg-primary/10 p-3 text-sm">
+          <span><span className="font-medium">ModPatcher {update.version} is available.</span> Finish any running install first; the app restarts to update.</span>
+          <Button size="sm" disabled={busy} onClick={go}><ArrowUpCircle className="size-4" />{busy ? "Updating…" : "Update and restart"}</Button>
+        </div>
+      )}
+      <ErrorBox msg={err} onClose={() => setErr(null)} />
+    </>
+  );
+}
+
 // ---------------- Shell ----------------
 
 export default function App() {
@@ -737,6 +765,7 @@ export default function App() {
       <main className="min-w-0 flex-1 overflow-auto p-8">
         <div className="mx-auto max-w-3xl space-y-4">
           <ErrorBox msg={err} onClose={() => setErr(null)} />
+          <AppUpdateBanner />
           {autoMsg && <div className="rounded-xl border border-primary/40 bg-primary/10 p-3 text-sm">{autoMsg}</div>}
           {screen === "install" && <InstallScreen key={prefill?.source ?? "new"} onDone={refresh} prefill={prefill} />}
           {screen === "patches" && <PatchesScreen data={data} refresh={refresh} onRepair={(p) => { setPrefill(p); setScreen("install"); }} updates={updates} links={links} checking={checking} onCheck={check} onLinksChanged={loadLinks} />}
