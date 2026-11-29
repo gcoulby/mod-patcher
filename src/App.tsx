@@ -1,0 +1,462 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle, ArchiveRestore, Check, Download, FileArchive, FileText, FolderOpen,
+  History as HistoryIcon, Layers, Package, Plus, RefreshCw, Rewind, Trash2, Undo2, X,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Progress as Bar } from "@/components/ui/progress";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  api, errText, fmtBytes, fmtDate, parseName,
+  type DestinationView, type FileRec, type Install, type Outcome, type Policy, type Preview, type Progress, type UndoKind, type UndoPlan,
+} from "./api";
+
+type Screen = "install" | "patches" | "history";
+
+// ---------------- shared bits ----------------
+
+function useProgress() {
+  const [p, setP] = useState<Progress | null>(null);
+  useEffect(() => {
+    const un = api.onProgress(setP);
+    return () => { un.then((f) => f()); };
+  }, []);
+  return [p, setP] as const;
+}
+
+function Card({ className = "", children }: { className?: string; children: React.ReactNode }) {
+  return <div className={`rounded-2xl border bg-card/80 shadow-lg shadow-black/10 backdrop-blur ${className}`}>{children}</div>;
+}
+
+function Empty({ icon: Icon, title, hint }: { icon: typeof Package; title: string; hint: string }) {
+  return (
+    <Card className="flex flex-col items-center gap-2 px-6 py-16 text-center">
+      <div className="grid size-12 place-items-center rounded-full bg-primary/15 text-primary"><Icon className="size-6" /></div>
+      <p className="font-medium">{title}</p>
+      <p className="text-sm text-muted-foreground">{hint}</p>
+    </Card>
+  );
+}
+
+const statusStyle: Record<Install["status"], string> = {
+  applied: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  rolled_back: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+  uninstalled: "bg-muted text-muted-foreground border-transparent",
+  failed: "bg-red-500/15 text-red-300 border-red-500/30",
+};
+function StatusBadge({ s }: { s: Install["status"] }) {
+  return <Badge variant="outline" className={`capitalize ${statusStyle[s]}`}>{s.replace("_", " ")}</Badge>;
+}
+
+function ErrorBox({ msg, onClose }: { msg: string | null; onClose?: () => void }) {
+  if (!msg) return null;
+  return (
+    <div className="flex items-start gap-3 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm">
+      <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive" />
+      <pre className="flex-1 whitespace-pre-wrap font-sans text-red-200">{msg}</pre>
+      {onClose && <button onClick={onClose} className="text-muted-foreground hover:text-foreground"><X className="size-4" /></button>}
+    </div>
+  );
+}
+
+function ProgressBlock({ p, onCancel }: { p: Progress | null; onCancel: () => void }) {
+  return (
+    <Card className="space-y-3 p-4">
+      <Bar value={p && p.total ? (p.done / p.total) * 100 : 0} />
+      <div className="flex items-center justify-between gap-4 text-sm text-muted-foreground">
+        <span className="truncate font-mono text-xs">{p ? `${p.done}/${p.total}  ${p.file}` : "Starting…"}</span>
+        <Button variant="outline" size="sm" onClick={onCancel}>Cancel</Button>
+      </div>
+    </Card>
+  );
+}
+
+function PageHeader({ title, sub, children }: { title: string; sub: string; children?: React.ReactNode }) {
+  return (
+    <div className="mb-6 flex items-end justify-between gap-4">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
+        <p className="mt-1 text-sm text-muted-foreground">{sub}</p>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+// ---------------- Install ----------------
+
+function PathField(props: {
+  step: number; label: string; hint: string; value: string; placeholder: string;
+  onChange: (v: string) => void; actions: { label: string; icon: typeof Package; run: () => void }[];
+}) {
+  return (
+    <Card className="p-5">
+      <div className="mb-3 flex items-center gap-3">
+        <span className="grid size-6 place-items-center rounded-full bg-primary/20 text-xs font-semibold text-primary">
+          {props.value ? <Check className="size-3.5" /> : props.step}
+        </span>
+        <div>
+          <p className="text-sm font-medium leading-none">{props.label}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{props.hint}</p>
+        </div>
+      </div>
+      <div className="flex gap-2">
+        <input
+          className="h-10 min-w-0 flex-1 rounded-lg border bg-background/60 px-3 font-mono text-xs outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/30"
+          value={props.value} placeholder={props.placeholder} spellCheck={false}
+          onChange={(e) => props.onChange(e.target.value)}
+        />
+        {props.actions.map((a) => (
+          <Button key={a.label} variant="secondary" className="h-10" onClick={a.run}><a.icon className="size-4" />{a.label}</Button>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+function TextField({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
+  return (
+    <label className="block space-y-1.5">
+      <span className="text-xs font-medium text-muted-foreground">{label}</span>
+      <input
+        className="h-10 w-full rounded-lg border bg-background/60 px-3 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/30"
+        value={value} onChange={(e) => onChange(e.target.value)}
+      />
+    </label>
+  );
+}
+
+function Stat({ label, value, tone }: { label: string; value: number; tone: string }) {
+  return (
+    <div className="rounded-xl border bg-background/40 p-4">
+      <p className={`text-2xl font-semibold tabular-nums ${tone}`}>{value}</p>
+      <p className="mt-0.5 text-xs text-muted-foreground">{label}</p>
+    </div>
+  );
+}
+
+function FileList({ title, files, open }: { title: string; files: string[]; open?: boolean }) {
+  if (!files.length) return null;
+  return (
+    <details className="group rounded-xl border bg-background/40" open={open}>
+      <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-sm font-medium">
+        {title}<span className="text-xs text-muted-foreground">{files.length} files</span>
+      </summary>
+      <ul className="max-h-52 overflow-auto border-t px-4 py-2 font-mono text-xs leading-6 text-muted-foreground">
+        {files.map((f) => <li key={f}>{f}</li>)}
+      </ul>
+    </details>
+  );
+}
+
+function InstallScreen({ onDone }: { onDone: () => void }) {
+  const [source, setSource] = useState("");
+  const [dest, setDest] = useState(() => { try { return localStorage.getItem("lastDest") ?? ""; } catch { return ""; } });
+  const [name, setName] = useState("");
+  const [version, setVersion] = useState("");
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [prog, setProg] = useProgress();
+
+  const setSrc = (s: string | null) => {
+    if (!s) return;
+    setSource(s); setPreview(null); setMsg(null);
+    const p = parseName(s);
+    setName(p.name); setVersion(p.version);
+  };
+
+  const doPreview = async () => {
+    setErr(null); setMsg(null); setBusy(true);
+    try { setPreview(await api.preview(source, dest)); } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+  };
+
+  const doInstall = async () => {
+    setErr(null); setBusy(true); setInstalling(true); setProg(null);
+    try {
+      try { localStorage.setItem("lastDest", dest); } catch { /* ignore */ }
+      const o: Outcome = await api.install(source, dest, name, version);
+      setMsg(o.result === "applied" ? `Installed ${o.files} file${o.files === 1 ? "" : "s"} successfully.` : "Nothing changed: every file already matches, so no record was created.");
+      setPreview(null); onDone();
+    } catch (e) { setErr(errText(e)); } finally { setBusy(false); setInstalling(false); }
+  };
+
+  const writes = preview ? preview.add.length + preview.overwrite.length : 0;
+  const ready = !!(source && dest && name.trim() && version.trim());
+  return (
+    <div className="space-y-4">
+      <PageHeader title="Install a patch" sub="Apply a mod release to your game folder. Everything is backed up first, so you can always undo it." />
+      <PathField step={1} label="Mod source" hint="A .zip release or an extracted folder" value={source} placeholder="Choose or paste a path…"
+        onChange={(v) => { setSource(v); setPreview(null); }}
+        actions={[
+          { label: "Zip", icon: FileArchive, run: async () => setSrc(await api.pickZip()) },
+          { label: "Folder", icon: FolderOpen, run: async () => setSrc(await api.pickFolder("Choose a mod folder")) },
+        ]} />
+      <PathField step={2} label="Game folder" hint="Where the files will be copied" value={dest} placeholder="Choose the game folder…"
+        onChange={(v) => { setDest(v); setPreview(null); }}
+        actions={[{ label: "Browse", icon: FolderOpen, run: async () => { const d = await api.pickFolder("Choose the game folder"); if (d) { setDest(d); setPreview(null); } } }]} />
+      <Card className="grid gap-4 p-5 sm:grid-cols-2">
+        <TextField label="Patch name" value={name} onChange={setName} />
+        <TextField label="Version" value={version} onChange={setVersion} />
+      </Card>
+
+      <div className="flex items-center gap-3">
+        <Button variant="secondary" size="lg" disabled={busy || !source || !dest} onClick={doPreview}>
+          {busy && !installing ? <RefreshCw className="size-4 animate-spin" /> : null}Preview changes
+        </Button>
+        <Button size="lg" disabled={busy || !preview || !ready || writes === 0} onClick={doInstall}>
+          <Download className="size-4" />Install{writes ? ` ${writes} files` : ""}
+        </Button>
+      </div>
+
+      {installing && <ProgressBlock p={prog} onCancel={() => api.cancel()} />}
+      <ErrorBox msg={err} onClose={() => setErr(null)} />
+      {msg && (
+        <div className="flex items-center gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-200">
+          <Check className="size-4" />{msg}
+        </div>
+      )}
+
+      {preview && (
+        <Card className="space-y-4 p-5">
+          <div className="flex items-baseline justify-between">
+            <h2 className="font-medium">Preview</h2>
+            <span className="text-xs text-muted-foreground">Source is a {preview.kind} · {fmtBytes(preview.total_bytes)} to write</span>
+          </div>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <Stat label="New files" value={preview.add.length} tone="text-emerald-400" />
+            <Stat label="Overwritten" value={preview.overwrite.length} tone="text-amber-400" />
+            <Stat label="Unchanged" value={preview.unchanged.length} tone="text-muted-foreground" />
+            <Stat label="Left from earlier" value={preview.orphaned.length} tone="text-sky-400" />
+          </div>
+          {writes === 0 && <p className="text-sm text-muted-foreground">Every file already matches, so installing would change nothing.</p>}
+          <FileList title="New files" files={preview.add} open />
+          <FileList title="Will be overwritten (originals backed up)" files={preview.overwrite} open />
+          <FileList title="Unchanged" files={preview.unchanged} />
+          <FileList title="From an earlier install, not in this one (left in place)" files={preview.orphaned} />
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// ---------------- Undo confirmation ----------------
+
+interface UndoState { kind: UndoKind; id: string; plan: UndoPlan; title: string }
+
+function UndoDialog({ undo, onClose, onDone }: { undo: UndoState | null; onClose: () => void; onDone: () => void }) {
+  const [policy, setPolicy] = useState<Policy>("skip");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [prog, setProg] = useProgress();
+  useEffect(() => { setErr(null); setPolicy("skip"); setBusy(false); setProg(null); }, [undo, setProg]);
+  if (!undo) return null;
+  const { plan } = undo;
+  const blocked = plan.blocked_by.length > 0;
+  const confirm = async () => {
+    setBusy(true); setErr(null);
+    try {
+      await api.runUndo(undo.kind, undo.id, plan.drift.length ? policy : "abort");
+      onDone(); onClose();
+    } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+  };
+  const choice = (v: Policy, title: string, hint: string) => (
+    <button onClick={() => setPolicy(v)}
+      className={`w-full rounded-xl border p-3 text-left transition ${policy === v ? "border-primary bg-primary/10" : "hover:bg-muted/50"}`}>
+      <p className="text-sm font-medium">{title}</p><p className="text-xs text-muted-foreground">{hint}</p>
+    </button>
+  );
+  return (
+    <Dialog open onOpenChange={(o) => { if (!o && !busy) onClose(); }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{undo.title}</DialogTitle>
+          <DialogDescription>
+            {plan.files} file{plan.files === 1 ? "" : "s"} will be put back in <span className="font-mono text-xs">{plan.destination}</span>
+            {plan.names.length > 0 && <>, undoing {plan.names.join(", ")}</>}.
+          </DialogDescription>
+        </DialogHeader>
+        {blocked && (
+          <ErrorBox msg={`Later installs change the same files: ${plan.blocked_by.join(", ")}. Uninstall or roll back those first, or use “Roll back to here” on an earlier version.`} />
+        )}
+        {plan.drift.length > 0 && (
+          <div className="space-y-3 text-sm">
+            <p className="flex items-start gap-2 text-amber-300"><AlertTriangle className="mt-0.5 size-4 shrink-0" />{plan.drift.length} file{plan.drift.length === 1 ? " has" : "s have"} changed since ModPatcher wrote {plan.drift.length === 1 ? "it" : "them"}. A game update is the usual cause.</p>
+            <ul className="max-h-28 overflow-auto rounded-lg border bg-background/40 p-2 font-mono text-xs text-muted-foreground">
+              {plan.drift.map((d) => <li key={d.rel_path}>{d.rel_path}</li>)}
+            </ul>
+            {choice("skip", "Skip those files", "Keep their current content, restore everything else")}
+            {choice("overwrite", "Restore anyway", "Overwrite the changes with the backed-up version")}
+          </div>
+        )}
+        {busy && <ProgressBlock p={prog} onCancel={() => api.cancel()} />}
+        <ErrorBox msg={err} />
+        <DialogFooter>
+          <Button variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
+          <Button variant="destructive" disabled={busy || blocked} onClick={confirm}>Confirm</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// ---------------- Installed patches ----------------
+
+function PatchesScreen({ data, refresh }: { data: DestinationView[]; refresh: () => void }) {
+  const [undo, setUndo] = useState<UndoState | null>(null);
+  const [files, setFiles] = useState<{ title: string; list: FileRec[] } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  const start = async (kind: UndoKind, id: string, title: string) => {
+    setErr(null);
+    try { setUndo({ kind, id, title, plan: await api.planUndo(kind, id) }); } catch (e) { setErr(errText(e)); }
+  };
+  const view = async (i: Install) => {
+    try { setFiles({ title: `${i.patch_name} ${i.version}`, list: await api.installFiles(i.id) }); } catch (e) { setErr(errText(e)); }
+  };
+
+  return (
+    <div className="space-y-6">
+      <PageHeader title="Installed patches" sub="Everything ModPatcher has applied, newest first." />
+      <ErrorBox msg={err} onClose={() => setErr(null)} />
+      {!data.length && <Empty icon={Layers} title="Nothing installed yet" hint="Install a patch and it will show up here." />}
+      {data.map((d) => {
+        const visible = d.installs.filter((i) => i.status !== "failed" || i.file_count > 0);
+        return (
+          <section key={d.id} className="space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2 text-sm text-muted-foreground">
+                <FolderOpen className="size-4 shrink-0" /><span className="truncate font-mono text-xs">{d.path}</span>
+              </div>
+              <Button variant="outline" size="sm" className="border-destructive/40 text-destructive hover:bg-destructive/10"
+                onClick={() => start("restore", String(d.id), "Restore original state")}>
+                <ArchiveRestore className="size-4" />Restore original
+              </Button>
+            </div>
+            <div className="space-y-2">
+              {[...visible].reverse().map((i) => (
+                <Card key={i.id} className="flex flex-wrap items-center gap-4 px-5 py-4">
+                  <div className="grid size-10 place-items-center rounded-xl bg-primary/15 text-primary"><Package className="size-5" /></div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-medium">{i.patch_name} <span className="font-normal text-muted-foreground">{i.version}</span></p>
+                    <p className="text-xs text-muted-foreground">{fmtDate(i.installed_at)} · {i.file_count} files</p>
+                  </div>
+                  <StatusBadge s={i.status} />
+                  <div className="flex gap-1">
+                    <Button size="sm" variant="ghost" onClick={() => view(i)}><FileText className="size-4" />Files</Button>
+                    {i.status === "applied" && <>
+                      <Button size="sm" variant="ghost" onClick={() => start("rollback", i.id, `Roll back to ${i.patch_name} ${i.version}`)}><Rewind className="size-4" />Roll back to here</Button>
+                      <Button size="sm" variant="ghost" className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => start("uninstall", i.id, `Uninstall ${i.patch_name} ${i.version}`)}><Trash2 className="size-4" />Uninstall</Button>
+                    </>}
+                  </div>
+                </Card>
+              ))}
+            </div>
+          </section>
+        );
+      })}
+      <UndoDialog undo={undo} onClose={() => setUndo(null)} onDone={refresh} />
+      <Dialog open={!!files} onOpenChange={(o) => !o && setFiles(null)}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader><DialogTitle>{files?.title}</DialogTitle><DialogDescription>{files?.list.length} files written by this install.</DialogDescription></DialogHeader>
+          <ul className="max-h-80 space-y-0.5 overflow-auto font-mono text-xs">
+            {files?.list.map((f) => (
+              <li key={f.rel_path} className="flex items-center gap-2">
+                <span className={`w-16 shrink-0 ${f.existed_before ? "text-amber-400" : "text-emerald-400"}`}>{f.existed_before ? "overwrote" : "added"}</span>
+                <span className="truncate">{f.rel_path}</span><span className="ml-auto shrink-0 text-muted-foreground">{fmtBytes(f.size_after)}</span>
+              </li>
+            ))}
+          </ul>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+// ---------------- History ----------------
+
+function HistoryScreen({ data }: { data: DestinationView[] }) {
+  const [sel, setSel] = useState<number | null>(null);
+  const d = data.find((x) => x.id === sel) ?? data[0];
+  if (!d) return (<><PageHeader title="History" sub="A timeline of every install and rollback." /><Empty icon={HistoryIcon} title="No history yet" hint="Installs and rollbacks will appear here." /></>);
+  type Ev = { at: number; text: string; id: string; key: string; kind: "install" | "undo" | "fail" };
+  const events: Ev[] = d.installs
+    .filter((i) => i.status !== "failed" || i.file_count > 0)
+    .flatMap((i): Ev[] => {
+      const ev: Ev[] = [{ at: i.installed_at, text: `Installed ${i.patch_name} ${i.version}`, id: i.id, key: i.id + "i", kind: "install" }];
+      if (i.status === "rolled_back") ev.push({ at: i.updated_at, text: `Rolled back ${i.patch_name} ${i.version}`, id: i.id, key: i.id + "u", kind: "undo" });
+      if (i.status === "uninstalled") ev.push({ at: i.updated_at, text: `Uninstalled ${i.patch_name} ${i.version}`, id: i.id, key: i.id + "u", kind: "undo" });
+      if (i.status === "failed") ev.push({ at: i.updated_at, text: `Failed and was undone: ${i.patch_name} ${i.version}`, id: i.id, key: i.id + "u", kind: "fail" });
+      return ev;
+    })
+    .sort((a, b) => b.at - a.at);
+  const dot = { install: "bg-emerald-500/20 text-emerald-400", undo: "bg-amber-500/20 text-amber-400", fail: "bg-red-500/20 text-red-400" };
+  return (
+    <div className="space-y-4">
+      <PageHeader title="History" sub="A timeline of every install and rollback.">
+        <select className="h-9 max-w-xs rounded-lg border bg-card px-3 text-sm" value={d.id} onChange={(e) => setSel(Number(e.target.value))}>
+          {data.map((x) => <option key={x.id} value={x.id}>{x.path}</option>)}
+        </select>
+      </PageHeader>
+      <Card className="p-6">
+        <ol className="relative space-y-6 before:absolute before:bottom-2 before:left-4 before:top-2 before:w-px before:bg-border">
+          {events.map((e) => (
+            <li key={e.key} className="relative flex gap-4">
+              <span className={`z-10 grid size-8 shrink-0 place-items-center rounded-full ${dot[e.kind]}`}>
+                {e.kind === "install" ? <Plus className="size-4" /> : e.kind === "undo" ? <Undo2 className="size-4" /> : <X className="size-4" />}
+              </span>
+              <div className="min-w-0 pt-0.5">
+                <p className="text-sm font-medium">{e.text}</p>
+                <p className="text-xs text-muted-foreground">{fmtDate(e.at)} · <span className="font-mono">{e.id}</span></p>
+              </div>
+            </li>
+          ))}
+        </ol>
+      </Card>
+    </div>
+  );
+}
+
+// ---------------- Shell ----------------
+
+export default function App() {
+  const [screen, setScreen] = useState<Screen>("install");
+  const [data, setData] = useState<DestinationView[]>([]);
+  const [err, setErr] = useState<string | null>(null);
+  const refresh = useCallback(() => { api.listInstalled().then(setData).catch((e) => setErr(errText(e))); }, []);
+  useEffect(refresh, [refresh]);
+
+  const applied = data.reduce((n, d) => n + d.installs.filter((i) => i.status === "applied").length, 0);
+  const tabs: [Screen, string, typeof Package][] = [["install", "Install", Download], ["patches", "Installed patches", Layers], ["history", "History", HistoryIcon]];
+  return (
+    <div className="flex min-h-screen">
+      <aside className="sticky top-0 flex h-screen w-60 shrink-0 flex-col border-r bg-sidebar/80 p-4 backdrop-blur">
+        <div className="mb-8 flex items-center gap-3 px-2 pt-2">
+          <div className="grid size-9 place-items-center rounded-xl bg-gradient-to-br from-indigo-400 to-violet-600 text-white shadow-lg shadow-indigo-500/30"><Package className="size-5" /></div>
+          <span className="text-lg font-semibold tracking-tight">ModPatcher</span>
+        </div>
+        <nav className="space-y-1">
+          {tabs.map(([k, label, Icon]) => (
+            <button key={k} onClick={() => { setScreen(k); refresh(); }}
+              className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition ${screen === k ? "bg-sidebar-accent text-foreground" : "text-muted-foreground hover:bg-sidebar-accent/50 hover:text-foreground"}`}>
+              <Icon className={`size-4 ${screen === k ? "text-primary" : ""}`} />{label}
+              {k === "patches" && applied > 0 && <span className="ml-auto rounded-full bg-primary/20 px-2 py-0.5 text-xs text-primary">{applied}</span>}
+            </button>
+          ))}
+        </nav>
+        <p className="mt-auto px-2 text-xs text-muted-foreground">Backed up. Reversible.</p>
+      </aside>
+      <main className="min-w-0 flex-1 overflow-auto p-8">
+        <div className="mx-auto max-w-3xl space-y-4">
+          <ErrorBox msg={err} onClose={() => setErr(null)} />
+          {screen === "install" && <InstallScreen onDone={refresh} />}
+          {screen === "patches" && <PatchesScreen data={data} refresh={refresh} />}
+          {screen === "history" && <HistoryScreen data={data} />}
+        </div>
+      </main>
+    </div>
+  );
+}
