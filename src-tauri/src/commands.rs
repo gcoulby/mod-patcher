@@ -6,6 +6,7 @@ use crate::db::{self, Destination, FileRec, Install};
 use crate::install::{self, Outcome, Preview};
 use crate::paths::Res;
 use crate::restore::{self, Policy, UndoPlan};
+use crate::{scripts, updater};
 use crate::store::Store;
 use crate::verify::{self, VerifyReport};
 use rusqlite::Connection;
@@ -45,13 +46,14 @@ fn progress_emitter(app: AppHandle) -> impl Fn(crate::ctl::Progress) {
 pub async fn preview(state: State<'_, Arc<AppState>>, source: String,
     destination: String,
     subdir: Option<String>,
+    rename: Option<String>,
     name: String,
     replace: Option<String>,
 ) -> Res<Preview> {
     let s = state.inner().clone();
     blocking(move || {
         let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?;
-        install::preview(&conn, &s.tmp, Path::new(&destination), Path::new(&source), subdir.as_deref().unwrap_or(""), &name, replace.as_deref())
+        install::preview(&conn, &s.tmp, Path::new(&destination), Path::new(&source), subdir.as_deref().unwrap_or(""), rename.as_deref().unwrap_or(""), &name, replace.as_deref())
     })
     .await
 }
@@ -63,6 +65,7 @@ pub async fn install(
     source: String,
     destination: String,
     subdir: Option<String>,
+    rename: Option<String>,
     name: String,
     version: String,
     replace: Option<String>,
@@ -74,7 +77,7 @@ pub async fn install(
         let progress = progress_emitter(app);
         let ctl = Ctl { cancel: &s.cancel, progress: &progress, crash_after: None };
         install::install(
-            &conn, &s.store, &s.cache, &s.tmp, Path::new(&destination), Path::new(&source), subdir.as_deref().unwrap_or(""), &name, &version, replace.as_deref(), &ctl,
+            &conn, &s.store, &s.cache, &s.tmp, Path::new(&destination), Path::new(&source), subdir.as_deref().unwrap_or(""), rename.as_deref().unwrap_or(""), &name, &version, replace.as_deref(), &ctl,
         )
     })
     .await
@@ -167,6 +170,95 @@ pub async fn clear_cache(state: State<'_, Arc<AppState>>) -> Res<ClearResult> {
         let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?;
         let (removed, bytes) = s.cache.clear_unused(&conn)?;
         Ok(ClearResult { removed, bytes })
+    })
+    .await
+}
+
+// ---------------- game folder, scripts, GitHub updates ----------------
+
+/// Open a known game folder in the file manager. Only folders ModPatcher has installed into can be opened.
+#[tauri::command]
+pub async fn open_folder(state: State<'_, Arc<AppState>>, destination_id: i64) -> Res<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let path = {
+            let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?;
+            db::destination_by_id(&conn, destination_id)?.path
+        };
+        if !Path::new(&path).is_dir() {
+            return Err(format!("The game folder '{path}' no longer exists. Check the drive is connected."));
+        }
+        let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        // Explorer reports exit code 1 even on success, so only a failure to start is an error.
+        std::process::Command::new(opener)
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Could not open '{path}': {e}. Open it from File Explorer instead."))?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_scripts(state: State<'_, Arc<AppState>>, destination_id: i64) -> Res<Vec<scripts::Script>> {
+    let s = state.inner().clone();
+    blocking(move || { let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?; scripts::list(&conn, destination_id) }).await
+}
+
+#[tauri::command]
+pub async fn save_script(
+    state: State<'_, Arc<AppState>>, id: Option<i64>, destination_id: i64, name: String, command: String, args: String,
+) -> Res<i64> {
+    let s = state.inner().clone();
+    blocking(move || { let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?; scripts::save(&conn, id, destination_id, &name, &command, &args) }).await
+}
+
+#[tauri::command]
+pub async fn delete_script(state: State<'_, Arc<AppState>>, id: i64) -> Res<()> {
+    let s = state.inner().clone();
+    blocking(move || { let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?; scripts::delete(&conn, id) }).await
+}
+
+/// Launch a saved script; returns the process id.
+#[tauri::command]
+pub async fn run_script(state: State<'_, Arc<AppState>>, id: i64) -> Res<u32> {
+    let s = state.inner().clone();
+    blocking(move || { let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?; scripts::run(&conn, id) }).await
+}
+
+#[tauri::command]
+pub async fn list_links(state: State<'_, Arc<AppState>>) -> Res<Vec<updater::Link>> {
+    let s = state.inner().clone();
+    blocking(move || { let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?; updater::links(&conn) }).await
+}
+
+#[tauri::command]
+pub async fn link_github(state: State<'_, Arc<AppState>>, destination_id: i64, patch_name: String, repo: String, pattern: String) -> Res<()> {
+    let s = state.inner().clone();
+    blocking(move || { let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?; updater::link_set(&conn, destination_id, &patch_name, &repo, &pattern) }).await
+}
+
+#[tauri::command]
+pub async fn unlink_github(state: State<'_, Arc<AppState>>, destination_id: i64, patch_name: String) -> Res<()> {
+    let s = state.inner().clone();
+    blocking(move || { let conn = s.db.lock().map_err(|_| "Database lock poisoned".to_string())?; updater::link_remove(&conn, destination_id, &patch_name) }).await
+}
+
+/// Ask GitHub about every linked patch. Called when the app starts and on demand.
+#[tauri::command]
+pub async fn check_updates(state: State<'_, Arc<AppState>>) -> Res<Vec<updater::UpdateStatus>> {
+    let s = state.inner().clone();
+    blocking(move || updater::check_all(&s.db)).await
+}
+
+#[tauri::command]
+pub async fn apply_update(app: AppHandle, state: State<'_, Arc<AppState>>, destination_id: i64, patch_name: String) -> Res<Outcome> {
+    let s = state.inner().clone();
+    s.cancel.store(false, Ordering::SeqCst);
+    blocking(move || {
+        let progress = progress_emitter(app);
+        let ctl = Ctl { cancel: &s.cancel, progress: &progress, crash_after: None };
+        updater::apply(&s.db, &s.store, &s.cache, &s.tmp, destination_id, &patch_name, &ctl)
     })
     .await
 }

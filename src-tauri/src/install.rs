@@ -15,6 +15,11 @@ use std::path::{Path, PathBuf};
 
 /// Temp directory removed on drop.
 pub struct TempGuard(PathBuf);
+impl TempGuard {
+    pub fn new(p: PathBuf) -> Self {
+        Self(p)
+    }
+}
 impl Drop for TempGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -130,12 +135,17 @@ fn extract_zip(zip_path: &Path, into: &Path) -> Res<()> {
 }
 
 /// Resolve the source: a directory is used in place, a `.zip` is extracted to a temp directory with path checks,
-/// and any other single file is installed as is (into `subdir` of the destination, if given).
-pub fn stage_source(tmp_root: &Path, source: &Path, subdir: &str) -> Res<Staged> {
+/// and any other single file is installed into `subdir` of the destination (if given), under `rename` (if given).
+/// `rename` only applies to a single file and must be a bare file name.
+pub fn stage_source(tmp_root: &Path, source: &Path, subdir: &str, rename: &str) -> Res<Staged> {
     let md = fs::metadata(source).map_err(|e| store::io_msg(source, "open", &e))?;
     let is_zip = source.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false);
     if md.is_file() && !is_zip {
-        let name = source.file_name().unwrap().to_string_lossy().to_string();
+        let rename = rename.trim();
+        if rename.contains(['/', '\\']) {
+            return Err(format!("'{rename}' is not a file name. Enter a name without folders; use the subfolder box for the folder."));
+        }
+        let name = if rename.is_empty() { source.file_name().unwrap().to_string_lossy().to_string() } else { rename.to_string() };
         let sub = subdir.trim().trim_matches(['/', '\\']);
         let rel = paths::clean_rel(&if sub.is_empty() { name } else { format!("{sub}/{name}") })?;
         let root = source.parent().unwrap_or(source).to_path_buf();
@@ -273,8 +283,9 @@ fn find_replaceable(conn: &Connection, dest: &Path, name: &str) -> Res<Option<Re
     }
 }
 
-pub fn preview(conn: &Connection, tmp_root: &Path, dest: &Path, source: &Path, subdir: &str, name: &str, replace: Option<&str>) -> Res<Preview> {
-    let staged = stage_source(tmp_root, source, subdir)?;
+#[allow(clippy::too_many_arguments)]
+pub fn preview(conn: &Connection, tmp_root: &Path, dest: &Path, source: &Path, subdir: &str, rename: &str, name: &str, replace: Option<&str>) -> Res<Preview> {
+    let staged = stage_source(tmp_root, source, subdir, rename)?;
     let mut p = make_plan(conn, dest, &staged, replace)?.preview;
     p.replaceable = find_replaceable(conn, dest, name)?;
     Ok(p)
@@ -289,12 +300,13 @@ pub fn install(
     dest: &Path,
     source: &Path,
     subdir: &str,
+    rename: &str,
     name: &str,
     version: &str,
     replace: Option<&str>,
     ctl: &Ctl,
 ) -> Res<Outcome> {
-    let staged = stage_source(tmp_root, source, subdir)?;
+    let staged = stage_source(tmp_root, source, subdir, rename)?;
     if let Some(id) = replace {
         // Upgrade: take the old version off first. Files the user changed since are kept, not overwritten.
         ctl.check_cancel()?;
@@ -469,7 +481,7 @@ mod tests {
 
     fn do_install_named(e: &Env, src: &Path, name: &str, ver: &str, crash: Option<usize>, replace: Option<&str>) -> Res<Outcome> {
         let ctl = Ctl { cancel: &e.cancel, progress: &|_| {}, crash_after: crash };
-        install(&e.conn, &e.store, &e.cache, &e.tmp, &e.dest, src, "", name, ver, replace, &ctl)
+        install(&e.conn, &e.store, &e.cache, &e.tmp, &e.dest, src, "", "", name, ver, replace, &ctl)
     }
 
     fn undo(e: &Env, kind: &str, id: &str, policy: Policy) -> Res<()> {
@@ -642,7 +654,7 @@ mod tests {
         let a = make_src(&e, "a", &[("shared.txt", b"a"), ("a_only.txt", b"a1")]);
         let b = make_src(&e, "b", &[("shared.txt", b"b"), ("b_only.txt", b"b1")]);
         let ia = id_of(do_install_named(&e, &a, "ModA", "1", None, None));
-        let p = preview(&e.conn, &e.tmp, &e.dest, &b, "", "ModB", None).unwrap();
+        let p = preview(&e.conn, &e.tmp, &e.dest, &b, "", "", "ModB", None).unwrap();
         assert_eq!(p.conflicts.len(), 1);
         assert_eq!(p.conflicts[0].install_id, ia);
         assert_eq!(p.conflicts[0].files, vec!["shared.txt"]);
@@ -660,11 +672,11 @@ mod tests {
         let v2 = make_src(&e, "v2", &[("shared.txt", b"v2"), ("keep.txt", b"k2"), ("new.txt", b"n")]);
         let i1 = id_of(do_install_named(&e, &v1, "Victory-Lite", "1", None, None));
 
-        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "", "victory-lite", None).unwrap();
+        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "", "", "victory-lite", None).unwrap();
         let r = p.replaceable.expect("same name is replaceable");
         assert_eq!(r.install_id, i1);
         assert!(r.blocked_by.is_empty());
-        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "", "Victory-Lite", Some(&i1)).unwrap();
+        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "", "", "Victory-Lite", Some(&i1)).unwrap();
         assert_eq!(p.removed, vec!["old_only.txt"]);
         assert!(p.conflicts.is_empty(), "the replaced version is not a conflict");
         assert!(p.orphaned.is_empty());
@@ -685,7 +697,7 @@ mod tests {
         let v2 = make_src(&e, "v2", &[("x.txt", b"2")]);
         id_of(do_install_named(&e, &v1, "Mod", "1", None, None));
         id_of(do_install_named(&e, &other, "Other", "1", None, None));
-        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "", "Mod", None).unwrap();
+        let p = preview(&e.conn, &e.tmp, &e.dest, &v2, "", "", "Mod", None).unwrap();
         assert_eq!(p.replaceable.unwrap().blocked_by.len(), 1);
     }
 
@@ -749,11 +761,11 @@ mod tests {
         let before = snapshot(&e.dest);
         let f = e.root.join("x.dll");
         fs::write(&f, b"new").unwrap();
-        let p = preview(&e.conn, &e.tmp, &e.dest, &f, "mods", "X", None).unwrap();
+        let p = preview(&e.conn, &e.tmp, &e.dest, &f, "mods", "", "X", None).unwrap();
         assert_eq!((p.kind.as_str(), p.overwrite.clone()), ("file", vec!["mods/x.dll".to_string()]));
 
         let ctl = Ctl { cancel: &e.cancel, progress: &|_| {}, crash_after: None };
-        let id = match install(&e.conn, &e.store, &e.cache, &e.tmp, &e.dest, &f, "mods", "X", "1", None, &ctl).unwrap() {
+        let id = match install(&e.conn, &e.store, &e.cache, &e.tmp, &e.dest, &f, "mods", "", "X", "1", None, &ctl).unwrap() {
             Outcome::Applied { id, .. } => id,
             o => panic!("{o:?}"),
         };
@@ -763,8 +775,14 @@ mod tests {
         assert_eq!(snapshot(&e.dest), before);
 
         // escaping subfolders are rejected, and a bare file lands in the root
-        assert!(preview(&e.conn, &e.tmp, &e.dest, &f, "../out", "X", None).is_err());
-        let p = preview(&e.conn, &e.tmp, &e.dest, &f, "", "X", None).unwrap();
+        assert!(preview(&e.conn, &e.tmp, &e.dest, &f, "../out", "", "X", None).is_err());
+        let p = preview(&e.conn, &e.tmp, &e.dest, &f, "", "", "X", None).unwrap();
         assert_eq!(p.add, vec!["x.dll"]);
+
+        // renamed on the way in; folders in the new name are refused
+        let p = preview(&e.conn, &e.tmp, &e.dest, &f, "mods", "renamed.dll", "X", None).unwrap();
+        assert_eq!(p.add, vec!["mods/renamed.dll"]);
+        assert!(preview(&e.conn, &e.tmp, &e.dest, &f, "", "a/b.dll", "X", None).is_err());
+        assert!(preview(&e.conn, &e.tmp, &e.dest, &f, "", "..\\b.dll", "X", None).is_err());
     }
 }

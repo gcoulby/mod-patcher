@@ -106,7 +106,7 @@ Destructive actions (uninstall, rollback, restore original) always show a confir
 ## Out of scope for v1
 
 - Mod dependency resolution or load ordering
-- Downloading mods or checking for updates
+- Downloading mods from anywhere other than a GitHub release the user has linked to a patch (see `updater.rs`)
 - Binary diffing or delta patches
 - Linux and macOS support (keep the code portable, but do not test for it)
 
@@ -122,6 +122,8 @@ src-tauri/
     install.rs         install flow and failure undo
     restore.rs         rollback, uninstall, restore original
     paths.rs           path validation and normalisation
+    scripts.rs         saved launch commands per game folder
+    updater.rs         GitHub release check and upgrade install
   migrations/
 src/                   frontend
 ```

@@ -5,7 +5,9 @@ pub mod db;
 pub mod install;
 pub mod paths;
 pub mod restore;
+pub mod scripts;
 pub mod store;
+pub mod updater;
 pub mod verify;
 
 use std::sync::atomic::AtomicBool;
@@ -49,6 +51,16 @@ pub fn run() {
             commands::verify_install,
             commands::cache_size,
             commands::clear_cache,
+            commands::open_folder,
+            commands::list_scripts,
+            commands::save_script,
+            commands::delete_script,
+            commands::run_script,
+            commands::list_links,
+            commands::link_github,
+            commands::unlink_github,
+            commands::check_updates,
+            commands::apply_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ModPatcher");

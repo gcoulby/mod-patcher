@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle, ArchiveRestore, Check, Download, FileArchive, FileText, FolderOpen,
-  History as HistoryIcon, Layers, Package, Plus, RefreshCw, Rewind, ShieldCheck, Trash2, Undo2, Wrench, X,
+  ArrowUpCircle, GitBranch, History as HistoryIcon, Layers, Package, Pencil, Play, Plus, RefreshCw, Rewind, ShieldCheck, Terminal, Trash2, Undo2, Wrench, X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -9,7 +9,7 @@ import { Progress as Bar } from "@/components/ui/progress";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   api, errText, fmtBytes, fmtDate, parseName,
-  type DestinationView, type FileRec, type Install, type Outcome, type Policy, type Preview, type Progress, type UndoKind, type UndoPlan, type VerifyReport,
+  type DestinationView, type FileRec, type GithubLink, type Install, type Outcome, type Policy, type Preview, type Progress, type Script, type UndoKind, type UndoPlan, type UpdateStatus, type VerifyReport,
 } from "./api";
 
 type Screen = "install" | "patches" | "history";
@@ -164,6 +164,7 @@ function InstallScreen({ onDone, prefill }: { onDone: () => void; prefill: Prefi
   const [replaceOn, setReplaceOn] = useState(true);
   const [isFile, setIsFile] = useState(false);
   const [subdir, setSubdir] = useState("");
+  const [rename, setRename] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -173,7 +174,7 @@ function InstallScreen({ onDone, prefill }: { onDone: () => void; prefill: Prefi
 
   const setSrc = (s: string | null, file = false) => {
     if (!s) return;
-    setSource(s); setPreview(null); setMsg(null); setIsFile(file);
+    setSource(s); setPreview(null); setMsg(null); setIsFile(file); setRename("");
     if (file) {
       // A single file: name it after the file, and default the version to today's date.
       const base = s.split(/[\\/]/).pop() ?? s;
@@ -189,9 +190,9 @@ function InstallScreen({ onDone, prefill }: { onDone: () => void; prefill: Prefi
   const doPreview = async (replace: boolean = replaceOn) => {
     setErr(null); setMsg(null); setBusy(true);
     try {
-      let p = await api.preview(source, dest, subdir, name, null);
+      let p = await api.preview(source, dest, subdir, rename, name, null);
       const r = p.replaceable;
-      if (replace && r && r.blocked_by.length === 0) p = await api.preview(source, dest, subdir, name, r.install_id);
+      if (replace && r && r.blocked_by.length === 0) p = await api.preview(source, dest, subdir, rename, name, r.install_id);
       setPreview(p);
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
@@ -201,7 +202,7 @@ function InstallScreen({ onDone, prefill }: { onDone: () => void; prefill: Prefi
     setErr(null); setBusy(true); setInstalling(true); setProg(null);
     try {
       try { localStorage.setItem("lastDest", dest); } catch { /* ignore */ }
-      const o: Outcome = await api.install(source, dest, subdir, name, version, replaceId);
+      const o: Outcome = await api.install(source, dest, subdir, rename, name, version, replaceId);
       setMsg(o.result === "applied" ? `Installed ${o.files} file${o.files === 1 ? "" : "s"} successfully.` : "Nothing changed: every file already matches, so no record was created.");
       setPreview(null); onDone();
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); setInstalling(false); }
@@ -226,9 +227,10 @@ function InstallScreen({ onDone, prefill }: { onDone: () => void; prefill: Prefi
         <TextField label="Patch name" value={name} onChange={setName} />
         <TextField label="Version" value={version} onChange={setVersion} />
         {showSubdir && (
-          <div className="sm:col-span-2">
+          <>
             <TextField label="Install into subfolder (optional, e.g. mods/plugins)" value={subdir} onChange={(v) => { setSubdir(v); setPreview(null); }} />
-          </div>
+            <TextField label="Save as (optional, rename the file in the game folder)" value={rename} onChange={(v) => { setRename(v); setPreview(null); }} />
+          </>
         )}
       </Card>
 
@@ -366,6 +368,99 @@ function UndoDialog({ undo, onClose, onDone }: { undo: UndoState | null; onClose
   );
 }
 
+// ---------------- Scripts ----------------
+
+function ScriptDialog({ dest, script, onClose, onSaved }: { dest: number; script: Partial<Script> | null; onClose: () => void; onSaved: () => void }) {
+  const [name, setName] = useState("");
+  const [command, setCommand] = useState("");
+  const [args, setArgs] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => { setName(script?.name ?? ""); setCommand(script?.command ?? ""); setArgs(script?.args ?? ""); setErr(null); }, [script]);
+  const save = async () => {
+    try { await api.saveScript(script?.id ?? null, dest, name, command, args); onSaved(); onClose(); } catch (e) { setErr(errText(e)); }
+  };
+  return (
+    <Dialog open={!!script} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{script?.id ? "Edit script" : "New script"}</DialogTitle>
+          <DialogDescription>Runs from the game folder. Use a path inside it (victory.exe) or a full path.</DialogDescription>
+        </DialogHeader>
+        <TextField label="Name" value={name} onChange={setName} />
+        <TextField label="Program" value={command} onChange={setCommand} />
+        <TextField label="Arguments (optional)" value={args} onChange={setArgs} />
+        <ErrorBox msg={err} />
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
+          <Button onClick={save}>Save</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ScriptsPanel({ dest, onError }: { dest: number; onError: (m: string) => void }) {
+  const [list, setList] = useState<Script[]>([]);
+  const [edit, setEdit] = useState<Partial<Script> | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const load = useCallback(() => { api.listScripts(dest).then(setList).catch((e) => onError(errText(e))); }, [dest, onError]);
+  useEffect(load, [load]);
+  const run = async (s: Script) => {
+    try { await api.runScript(s.id); setNote(`Started ${s.name}.`); } catch (e) { onError(errText(e)); }
+  };
+  return (
+    <div className="rounded-xl border bg-background/40 p-3">
+      <div className="flex items-center justify-between">
+        <p className="flex items-center gap-2 text-xs font-medium text-muted-foreground"><Terminal className="size-3.5" />Scripts</p>
+        <Button size="sm" variant="ghost" onClick={() => setEdit({})}><Plus className="size-4" />Add</Button>
+      </div>
+      {list.length === 0 && <p className="mt-1 text-xs text-muted-foreground">Save launch commands such as <span className="font-mono">victory.exe play --preload</span> and run them from here.</p>}
+      <ul className="mt-1 space-y-1">
+        {list.map((s) => (
+          <li key={s.id} className="flex items-center gap-2 text-sm">
+            <Button size="sm" variant="secondary" onClick={() => run(s)}><Play className="size-3.5" />{s.name}</Button>
+            <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">{s.command} {s.args}</span>
+            <Button size="sm" variant="ghost" onClick={() => setEdit(s)}><Pencil className="size-3.5" /></Button>
+            <Button size="sm" variant="ghost" className="text-destructive" onClick={async () => { await api.deleteScript(s.id).catch((e) => onError(errText(e))); load(); }}><Trash2 className="size-3.5" /></Button>
+          </li>
+        ))}
+      </ul>
+      {note && <p className="mt-1 text-xs text-emerald-300">{note}</p>}
+      <ScriptDialog dest={dest} script={edit} onClose={() => setEdit(null)} onSaved={load} />
+    </div>
+  );
+}
+
+// ---------------- GitHub link ----------------
+
+function LinkDialog({ target, link, onClose, onSaved }: { target: { dest: number; name: string } | null; link: GithubLink | undefined; onClose: () => void; onSaved: () => void }) {
+  const [repo, setRepo] = useState("");
+  const [pattern, setPattern] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => { setRepo(link?.repo ?? ""); setPattern(link?.asset_pattern ?? ""); setErr(null); }, [target, link]);
+  if (!target) return null;
+  const save = async () => { try { await api.linkGithub(target.dest, target.name, repo, pattern); onSaved(); onClose(); } catch (e) { setErr(errText(e)); } };
+  const remove = async () => { try { await api.unlinkGithub(target.dest, target.name); onSaved(); onClose(); } catch (e) { setErr(errText(e)); } };
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Updates for {target.name}</DialogTitle>
+          <DialogDescription>Link a public GitHub repository. ModPatcher checks its latest release when it starts and offers to install it as an upgrade.</DialogDescription>
+        </DialogHeader>
+        <TextField label="Repository (owner/name or URL)" value={repo} onChange={setRepo} />
+        <TextField label="Only use zip files containing (optional, e.g. lite)" value={pattern} onChange={setPattern} />
+        <ErrorBox msg={err} />
+        <DialogFooter>
+          {link && <Button variant="outline" className="mr-auto text-destructive" onClick={remove}>Unlink</Button>}
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
+          <Button onClick={save}>Save</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 // ---------------- Installed patches ----------------
 
 function VerifyDialog({ report, title, onClose }: { report: VerifyReport | null; title: string; onClose: () => void }) {
@@ -398,7 +493,22 @@ function VerifyDialog({ report, title, onClose }: { report: VerifyReport | null;
   );
 }
 
-function PatchesScreen({ data, refresh, onRepair }: { data: DestinationView[]; refresh: () => void; onRepair: (p: Prefill) => void }) {
+interface UpdateProps { updates: UpdateStatus[]; links: GithubLink[]; checking: boolean; onCheck: () => void; onLinksChanged: () => void }
+
+function PatchesScreen({ data, refresh, onRepair, updates, links, checking, onCheck, onLinksChanged }: { data: DestinationView[]; refresh: () => void; onRepair: (p: Prefill) => void } & UpdateProps) {
+  const [linkTarget, setLinkTarget] = useState<{ dest: number; name: string } | null>(null);
+  const [updating, setUpdating] = useState<string | null>(null);
+  const [prog, setProg] = useProgress();
+  const findLink = (dest: number, name: string) => links.find((l) => l.destination_id === dest && l.patch_name.toLowerCase() === name.toLowerCase());
+  const findUpdate = (dest: number, name: string) => updates.find((u) => u.destination_id === dest && u.patch_name.toLowerCase() === name.toLowerCase());
+  const applyUpdate = async (dest: number, name: string) => {
+    setErr(null); setNote(null); setUpdating(name); setProg(null);
+    try {
+      const o = await api.applyUpdate(dest, name);
+      setNote(o.result === "applied" ? `Updated ${name} (${o.files} files).` : `${name} already matches the latest release.`);
+      refresh(); onCheck();
+    } catch (e) { setErr(errText(e)); } finally { setUpdating(null); }
+  };
   const [verify, setVerify] = useState<{ title: string; report: VerifyReport } | null>(null);
   const [cacheBytes, setCacheBytes] = useState(0);
   const [note, setNote] = useState<string | null>(null);
@@ -432,10 +542,15 @@ function PatchesScreen({ data, refresh, onRepair }: { data: DestinationView[]; r
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           Cached sources: {fmtBytes(cacheBytes)}
           <Button size="sm" variant="outline" onClick={clear}>Clear unused</Button>
+          <Button size="sm" variant="outline" disabled={checking || !links.length} onClick={onCheck}>
+            <RefreshCw className={`size-3.5 ${checking ? "animate-spin" : ""}`} />Check for updates
+          </Button>
         </div>
       </PageHeader>
       {note && <p className="text-sm text-muted-foreground">{note}</p>}
+      {updates.filter((u) => u.error).map((u) => <p key={u.destination_id + u.patch_name} className="text-xs text-amber-300">Update check for {u.patch_name} failed: {u.error}</p>)}
       <ErrorBox msg={err} onClose={() => setErr(null)} />
+      {updating && <ProgressBlock p={prog} onCancel={() => api.cancel()} />}
       {!data.length && <Empty icon={Layers} title="Nothing installed yet" hint="Install a patch and it will show up here." />}
       {data.map((d) => {
         const visible = d.installs.filter((i) => i.status !== "failed" || i.file_count > 0);
@@ -445,11 +560,17 @@ function PatchesScreen({ data, refresh, onRepair }: { data: DestinationView[]; r
               <div className="flex min-w-0 items-center gap-2 text-sm text-muted-foreground">
                 <FolderOpen className="size-4 shrink-0" /><span className="truncate font-mono text-xs">{d.path}</span>
               </div>
-              <Button variant="outline" size="sm" className="border-destructive/40 text-destructive hover:bg-destructive/10"
-                onClick={() => start("restore", String(d.id), "Restore original state")}>
-                <ArchiveRestore className="size-4" />Restore original
-              </Button>
+              <div className="flex shrink-0 gap-2">
+                <Button variant="outline" size="sm" onClick={() => api.openFolder(d.id).catch((e) => setErr(errText(e)))}>
+                  <FolderOpen className="size-4" />Open folder
+                </Button>
+                <Button variant="outline" size="sm" className="border-destructive/40 text-destructive hover:bg-destructive/10"
+                  onClick={() => start("restore", String(d.id), "Restore original state")}>
+                  <ArchiveRestore className="size-4" />Restore original
+                </Button>
+              </div>
             </div>
+            <ScriptsPanel dest={d.id} onError={setErr} />
             <div className="space-y-2">
               {[...visible].reverse().map((i) => (
                 <Card key={i.id} className="flex flex-wrap items-center gap-4 px-5 py-4">
@@ -462,6 +583,15 @@ function PatchesScreen({ data, refresh, onRepair }: { data: DestinationView[]; r
                   <div className="flex gap-1">
                     <Button size="sm" variant="ghost" onClick={() => view(i)}><FileText className="size-4" />Files</Button>
                     {i.status === "applied" && <>
+                      {(() => {
+                        const u = findUpdate(d.id, i.patch_name);
+                        const latest = [...d.installs].reverse().find((x) => x.status === "applied" && x.patch_name.toLowerCase() === i.patch_name.toLowerCase());
+                        return u?.available && latest?.id === i.id ? (
+                          <Button size="sm" disabled={!!updating} onClick={() => applyUpdate(d.id, i.patch_name)}><ArrowUpCircle className="size-4" />Update to {u.latest_version}</Button>
+                        ) : null;
+                      })()}
+                      <Button size="sm" variant="ghost" title={findLink(d.id, i.patch_name)?.repo ?? "Link a GitHub repository for updates"}
+                        className={findLink(d.id, i.patch_name) ? "text-primary" : ""} onClick={() => setLinkTarget({ dest: d.id, name: i.patch_name })}><GitBranch className="size-4" /></Button>
                       <Button size="sm" variant="ghost" onClick={() => runVerify(i)}><ShieldCheck className="size-4" />Verify</Button>
                       {i.cache_file && <Button size="sm" variant="ghost" title="Reinstall from the cached source" onClick={() => onRepair({ source: i.cache_file!, dest: d.path, name: i.patch_name, version: i.version })}><Wrench className="size-4" />Repair</Button>}
                       <Button size="sm" variant="ghost" onClick={() => start("rollback", i.id, `Roll back to ${i.patch_name} ${i.version}`)}><Rewind className="size-4" />Roll back to here</Button>
@@ -474,6 +604,7 @@ function PatchesScreen({ data, refresh, onRepair }: { data: DestinationView[]; r
           </section>
         );
       })}
+      <LinkDialog target={linkTarget} link={linkTarget ? findLink(linkTarget.dest, linkTarget.name) : undefined} onClose={() => setLinkTarget(null)} onSaved={() => { onLinksChanged(); onCheck(); }} />
       <UndoDialog undo={undo} onClose={() => setUndo(null)} onDone={refresh} />
       <VerifyDialog report={verify?.report ?? null} title={verify?.title ?? ""} onClose={() => setVerify(null)} />
       <Dialog open={!!files} onOpenChange={(o) => !o && setFiles(null)}>
@@ -546,6 +677,17 @@ export default function App() {
   const [prefill, setPrefill] = useState<Prefill | null>(null);
   const refresh = useCallback(() => { api.listInstalled().then(setData).catch((e) => setErr(errText(e))); }, []);
   useEffect(refresh, [refresh]);
+  const [updates, setUpdates] = useState<UpdateStatus[]>([]);
+  const [links, setLinks] = useState<GithubLink[]>([]);
+  const [checking, setChecking] = useState(false);
+  const loadLinks = useCallback(() => { api.listLinks().then(setLinks).catch(() => {}); }, []);
+  const check = useCallback(async () => {
+    setChecking(true);
+    try { setUpdates(await api.checkUpdates()); } catch (e) { setErr(errText(e)); } finally { setChecking(false); }
+  }, []);
+  // Look for new releases whenever the app starts.
+  useEffect(() => { loadLinks(); check(); }, [loadLinks, check]);
+  const pending = updates.filter((u) => u.available).length;
 
   const applied = data.reduce((n, d) => n + d.installs.filter((i) => i.status === "applied").length, 0);
   const tabs: [Screen, string, typeof Package][] = [["install", "Install", Download], ["patches", "Installed patches", Layers], ["history", "History", HistoryIcon]];
@@ -561,7 +703,8 @@ export default function App() {
             <button key={k} onClick={() => { if (k === "install") setPrefill(null); setScreen(k); refresh(); }}
               className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition ${screen === k ? "bg-sidebar-accent text-foreground" : "text-muted-foreground hover:bg-sidebar-accent/50 hover:text-foreground"}`}>
               <Icon className={`size-4 ${screen === k ? "text-primary" : ""}`} />{label}
-              {k === "patches" && applied > 0 && <span className="ml-auto rounded-full bg-primary/20 px-2 py-0.5 text-xs text-primary">{applied}</span>}
+              {k === "patches" && pending > 0 && <span title="Updates available" className="ml-auto rounded-full bg-amber-500/20 px-2 py-0.5 text-xs text-amber-300">{pending} new</span>}
+              {k === "patches" && pending === 0 && applied > 0 && <span className="ml-auto rounded-full bg-primary/20 px-2 py-0.5 text-xs text-primary">{applied}</span>}
             </button>
           ))}
         </nav>
@@ -571,7 +714,7 @@ export default function App() {
         <div className="mx-auto max-w-3xl space-y-4">
           <ErrorBox msg={err} onClose={() => setErr(null)} />
           {screen === "install" && <InstallScreen key={prefill?.source ?? "new"} onDone={refresh} prefill={prefill} />}
-          {screen === "patches" && <PatchesScreen data={data} refresh={refresh} onRepair={(p) => { setPrefill(p); setScreen("install"); }} />}
+          {screen === "patches" && <PatchesScreen data={data} refresh={refresh} onRepair={(p) => { setPrefill(p); setScreen("install"); }} updates={updates} links={links} checking={checking} onCheck={check} onLinksChanged={loadLinks} />}
           {screen === "history" && <HistoryScreen data={data} />}
         </div>
       </main>
