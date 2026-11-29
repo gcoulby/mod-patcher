@@ -4,6 +4,7 @@ import {
   ArrowUpCircle, GitBranch, History as HistoryIcon, Layers, Package, Pencil, Play, Plus, RefreshCw, Rewind, ShieldCheck, Terminal, Trash2, Undo2, Wrench, X,
 } from "lucide-react";
 import { check as checkAppUpdate, type Update } from "@tauri-apps/plugin-updater";
+import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -678,11 +679,17 @@ function HistoryScreen({ data }: { data: DestinationView[] }) {
 // ---------------- ModPatcher self-update ----------------
 
 /** Checks the latest ModPatcher release on GitHub. Installing restarts the app, so it waits for a click. */
-function AppUpdateBanner() {
+function AppUpdateBanner({ nonce, onStatus }: { nonce: number; onStatus: (s: string) => void }) {
   const [update, setUpdate] = useState<Update | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  useEffect(() => { checkAppUpdate().then(setUpdate).catch(() => { /* offline or no release yet */ }); }, []);
+  // Runs on start (nonce 0) and again whenever "Check for updates" is clicked.
+  useEffect(() => {
+    onStatus("Checking for updates…");
+    checkAppUpdate()
+      .then((u) => { setUpdate(u); onStatus(u ? `Version ${u.version} is available.` : "You are up to date."); })
+      .catch((e) => onStatus(`Update check failed: ${errText(e)}`));
+  }, [nonce]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!update && !err) return null;
   const go = async () => {
     setBusy(true); setErr(null);
@@ -708,6 +715,10 @@ export default function App() {
   const [data, setData] = useState<DestinationView[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const [prefill, setPrefill] = useState<Prefill | null>(null);
+  const [appVersion, setAppVersion] = useState("");
+  const [updateNonce, setUpdateNonce] = useState(0);
+  const [updateStatus, setUpdateStatus] = useState("");
+  useEffect(() => { getVersion().then(setAppVersion).catch(() => {}); }, []);
   const refresh = useCallback(() => { api.listInstalled().then(setData).catch((e) => setErr(errText(e))); }, []);
   useEffect(refresh, [refresh]);
   const [updates, setUpdates] = useState<UpdateStatus[]>([]);
@@ -760,12 +771,17 @@ export default function App() {
             </button>
           ))}
         </nav>
-        <p className="mt-auto px-2 text-xs text-muted-foreground">Backed up. Reversible.</p>
+        <div className="mt-auto space-y-1 px-2 text-xs text-muted-foreground">
+          <p>Backed up. Reversible.</p>
+          <p className="font-medium text-foreground">ModPatcher {appVersion ? `v${appVersion}` : ""}</p>
+          <p title={updateStatus}>{updateStatus}</p>
+          <button className="text-primary hover:underline" onClick={() => setUpdateNonce((n) => n + 1)}>Check for updates</button>
+        </div>
       </aside>
       <main className="min-w-0 flex-1 overflow-auto p-8">
         <div className="mx-auto max-w-3xl space-y-4">
           <ErrorBox msg={err} onClose={() => setErr(null)} />
-          <AppUpdateBanner />
+          <AppUpdateBanner nonce={updateNonce} onStatus={setUpdateStatus} />
           {autoMsg && <div className="rounded-xl border border-primary/40 bg-primary/10 p-3 text-sm">{autoMsg}</div>}
           {screen === "install" && <InstallScreen key={prefill?.source ?? "new"} onDone={refresh} prefill={prefill} />}
           {screen === "patches" && <PatchesScreen data={data} refresh={refresh} onRepair={(p) => { setPrefill(p); setScreen("install"); }} updates={updates} links={links} checking={checking} onCheck={check} onLinksChanged={loadLinks} />}
