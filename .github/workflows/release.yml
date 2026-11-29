@@ -1,12 +1,22 @@
 name: Release
 
-# Push a tag such as v0.2.0 to build and publish a release. The app checks the latest release for updates.
+# Every push to main that changes the app builds, signs and publishes a new release.
+# The version is stamped as 0.1.<run number> at build time, so it always increases and
+# installed copies (which check the latest release's latest.json) see it as an update.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
+  workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -14,15 +24,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Tag must match the app version
+      - name: Stamp the version
         shell: bash
         run: |
-          v=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          c=$(grep -m1 '^version' src-tauri/Cargo.toml | cut -d'"' -f2)
-          if [ "v$v" != "$GITHUB_REF_NAME" ] || [ "$c" != "$v" ]; then
-            echo "Tag is $GITHUB_REF_NAME but tauri.conf.json is $v and Cargo.toml is $c. Bump both to match, then re-tag."
-            exit 1
-          fi
+          V="0.1.${{ github.run_number }}"
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+          node -e '
+            const fs = require("fs"), v = process.argv[1];
+            for (const f of ["package.json", "src-tauri/tauri.conf.json"]) {
+              const j = JSON.parse(fs.readFileSync(f, "utf8")); j.version = v;
+              fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n");
+            }
+            const c = fs.readFileSync("src-tauri/Cargo.toml", "utf8").replace(/^version = ".*"$/m, `version = "${v}"`);
+            fs.writeFileSync("src-tauri/Cargo.toml", c);
+          ' "$V"
 
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -43,8 +58,8 @@ jobs:
           # The signing key has no password (GitHub cannot store an empty secret, so it is set here).
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: ModPatcher ${{ github.ref_name }}
+          tagName: v${{ env.VERSION }}
+          releaseName: ModPatcher v${{ env.VERSION }}
           releaseBody: See the assets to download the installer. Installed copies update themselves.
           releaseDraft: false
           prerelease: false
