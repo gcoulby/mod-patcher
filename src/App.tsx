@@ -452,7 +452,7 @@ function LinkDialog({ target, link, onClose, onSaved }: { target: { dest: number
           <DialogDescription>Link a public GitHub repository. ModPatcher checks its latest release when it starts and offers to install it as an upgrade.</DialogDescription>
         </DialogHeader>
         <TextField label="Repository (owner/name or URL)" value={repo} onChange={setRepo} />
-        <TextField label="Only use zip files containing (optional, e.g. lite)" value={pattern} onChange={setPattern} />
+        <TextField label="File to download (optional): a file name such as victory.exe, or text the zip name contains, e.g. lite" value={pattern} onChange={setPattern} />
         <label className="flex cursor-pointer items-start gap-3 text-sm">
           <input type="checkbox" className="mt-1" checked={auto} onChange={(e) => setAuto(e.target.checked)} />
           <span><span className="font-medium">Update automatically</span><span className="block text-xs text-muted-foreground">Install new releases when ModPatcher starts. The old version is backed up, so you can still roll back.</span></span>

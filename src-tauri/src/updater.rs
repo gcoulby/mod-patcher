@@ -155,17 +155,25 @@ pub fn parse_release(json: &str) -> Res<Release> {
     Ok(Release { tag, assets })
 }
 
-/// The zip to install: the first whose name contains `pattern` (case-insensitive), or the first zip if no pattern.
+pub fn is_zip(a: &Asset) -> bool {
+    a.name.to_lowercase().ends_with(".zip")
+}
+
+/// The asset to install. An exact file name (any type, e.g. `victory.exe`) selects that single file.
+/// Otherwise the first zip whose name contains `pattern` (case-insensitive), or the first zip if no pattern.
 pub fn pick_asset<'a>(rel: &'a Release, pattern: &str) -> Res<&'a Asset> {
     let pat = pattern.trim().to_lowercase();
+    if let Some(a) = rel.assets.iter().find(|a| !pat.is_empty() && a.name.to_lowercase() == pat) {
+        return Ok(a);
+    }
     rel.assets
         .iter()
-        .find(|a| a.name.to_lowercase().ends_with(".zip") && a.name.to_lowercase().contains(&pat))
+        .find(|a| is_zip(a) && a.name.to_lowercase().contains(&pat))
         .ok_or_else(|| {
             if pat.is_empty() {
                 format!("Release {} has no .zip file attached. Ask the author to attach one, or install it manually.", rel.tag)
             } else {
-                format!("Release {} has no .zip file with '{pattern}' in its name. Change the file filter for this patch.", rel.tag)
+                format!("Release {} has no file named '{pattern}' and no .zip with that in its name. Change the file filter for this patch.", rel.tag)
             }
         })
 }
@@ -284,21 +292,32 @@ pub fn apply(
     ctl.check_cancel()?;
 
     let conn = db.lock().map_err(|_| "Database lock poisoned".to_string())?;
+    let prev = installed(&conn, dest_id, &link.patch_name)?;
     // Replace the installed version when nothing later depends on it, otherwise install on top.
-    let replace = match installed(&conn, dest_id, &link.patch_name)? {
-        Some(i) if restore::blockers(&conn, &i.id)?.is_empty() => Some(i.id),
+    let replace = match &prev {
+        Some(i) if restore::blockers(&conn, &i.id)?.is_empty() => Some(i.id.clone()),
         _ => None,
     };
+    // A single file goes back where the previous install put it (same folder and name), else the game folder.
+    let (subdir, rename) = match (&prev, is_zip(&asset)) {
+        (Some(i), false) => match db::files_for(&conn, &i.id)?.as_slice() {
+            [f] => match f.rel_path.rsplit_once('/') {
+                Some((dir, name)) => (dir.to_string(), name.to_string()),
+                None => (String::new(), f.rel_path.clone()),
+            },
+            _ => (String::new(), String::new()),
+        },
+        _ => (String::new(), String::new()),
+    };
     let out = install::install(
-        &conn, store, cache, tmp_root, Path::new(&dest_path), &file, "", "", &link.patch_name, &normalise(&rel.tag), replace.as_deref(), ctl,
+        &conn, store, cache, tmp_root, Path::new(&dest_path), &file, &subdir, &rename, &link.patch_name, &normalise(&rel.tag), replace.as_deref(), ctl,
     )?;
     stamp_set(&conn, dest_id, &link.patch_name, &stamp_of(&asset))?;
     Ok(out)
 }
 
 fn sanitise_file_name(n: &str) -> String {
-    let s: String = n.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
-    if s.to_lowercase().ends_with(".zip") { s } else { format!("{s}.zip") }
+    n.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect()
 }
 
 #[cfg(test)]
@@ -327,6 +346,11 @@ mod tests {
         assert_eq!(pick_asset(&r, "").unwrap().id, 2);
         assert_eq!(pick_asset(&r, "FULL").unwrap().id, 3);
         assert!(pick_asset(&r, "nope").is_err());
+        // an exact name selects a single non-zip file
+        let single = parse_release(r#"{"tag_name":"v1","assets":[{"id":9,"name":"victory.exe","browser_download_url":"https://github.com/o/r/releases/download/v1/victory.exe","updated_at":"t"}]}"#).unwrap();
+        assert_eq!(pick_asset(&single, "Victory.exe").unwrap().id, 9);
+        assert!(!is_zip(&single.assets[0]));
+        assert!(pick_asset(&single, "").is_err()); // no pattern still means "a zip"
         assert!(parse_release("{}").is_err());
         assert!(parse_release("not json").is_err());
     }
